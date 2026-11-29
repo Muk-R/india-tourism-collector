@@ -351,6 +351,23 @@ def task_fingerprint(task: Task, base_sha: str, input_digest: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def retryable_agent_error(stderr: str) -> bool:
+    terminal_errors = (
+        "unexpected argument",
+        "cannot be used with",
+        "unrecognized option",
+        "not logged in",
+        "authentication required",
+        "failed to initialize in-process app-server client",
+        "http 401",
+        "http 403",
+        "401 unauthorized",
+        "403 forbidden",
+    )
+    folded = stderr.casefold()
+    return not any(marker in folded for marker in terminal_errors)
+
+
 def commit_agent_changes(worktree: Path, task: Task) -> bool:
     """Commit safe source changes without staging datasets, checkpoints, or secrets."""
     names = set(run(["git", "-C", str(worktree), "diff", "--name-only"]).splitlines())
@@ -453,8 +470,7 @@ def execute_task(
         if output.exists():
             output.unlink()
         cmd = codex_command([
-            "exec", "--json", "--sandbox", "workspace-write",
-            "--ask-for-approval", "never", "--ephemeral", "-C", str(worktree),
+            "exec", "--json", "--approve-for-me", "--ephemeral", "-C", str(worktree),
             "-o", str(output), prompt,
         ])
         completed = subprocess.run(cmd, text=True, capture_output=True, check=False)
@@ -485,12 +501,14 @@ def execute_task(
                 "handoff": str(persisted_handoff), "events_log": completed.stdout[-4000:],
             }
             return result
-        if attempt < max_attempts:
+        if attempt < max_attempts and retryable_agent_error(completed.stderr):
             backoffs = config["retry_backoff_seconds"]
             time.sleep(backoffs[min(attempt - 1, len(backoffs) - 1)])
+        else:
+            break
     return {
         "task": task.id, "status": "failed", "branch": branch,
-        "fingerprint": fingerprint, "attempts": max_attempts,
+        "fingerprint": fingerprint, "attempts": attempt,
         "error": completed.stderr[-2000:],
     }
 

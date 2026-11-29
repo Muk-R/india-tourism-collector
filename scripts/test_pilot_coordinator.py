@@ -126,6 +126,11 @@ class CoordinatorTests(unittest.TestCase):
                 self.assertTrue(coordinator.codex_authenticated())
                 self.assertEqual(probe.call_args.args[0][-2:], ["login", "status"])
 
+    def test_retry_policy_stops_on_authentication_and_cli_configuration_errors(self):
+        self.assertFalse(coordinator.retryable_agent_error("HTTP 403: Domain forbidden"))
+        self.assertFalse(coordinator.retryable_agent_error("error: unexpected argument '--ask-for-approval'"))
+        self.assertTrue(coordinator.retryable_agent_error("temporary connection reset"))
+
     def test_agent_source_changes_are_committed_for_integration(self):
         with tempfile.TemporaryDirectory() as temporary:
             worktree = Path(temporary)
