@@ -138,6 +138,24 @@ class CoordinatorTests(unittest.TestCase):
                 self.assertTrue(coordinator.codex_authenticated())
                 self.assertEqual(probe.call_args.args[0][-2:], ["login", "status"])
 
+    def test_codex_auth_probe_trusts_explicit_login_status_over_wrapper_exit_code(self):
+        with patch.object(coordinator, "codex_executable", return_value=r"C:\npm\codex.cmd"):
+            with patch.object(
+                coordinator.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 1, "", "Logged in using ChatGPT"),
+            ):
+                self.assertTrue(coordinator.codex_authenticated())
+
+    def test_codex_auth_probe_rejects_explicit_logged_out_status(self):
+        with patch.object(coordinator, "codex_executable", return_value=r"C:\npm\codex.cmd"):
+            with patch.object(
+                coordinator.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, "Not logged in", ""),
+            ):
+                self.assertFalse(coordinator.codex_authenticated())
+
     def test_agent_prompt_requires_free_sources_isolated_outputs_and_hyderabad_priority(self):
         task = next(task for task in self.tasks if task.id == "attraction-enrichment")
         prompt = coordinator.prompt_for(task, {}, "data/pilot/manifest.json", Path("isolated-output"))

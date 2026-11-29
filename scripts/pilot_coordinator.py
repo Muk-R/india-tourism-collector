@@ -164,6 +164,14 @@ def codex_authenticated() -> bool:
         codex_command(["login", "status"]), cwd=ROOT, text=True,
         capture_output=True, check=False,
     )
+    status = f"{result.stdout}\n{result.stderr}".casefold()
+    if "not logged in" in status or "not authenticated" in status:
+        return False
+    # The CLI's status message is more specific than the exit code. On Windows
+    # the .cmd shim can return a nonzero wrapper status even when Codex reports
+    # a valid ChatGPT login, so recognize that explicit success as well.
+    if re.search(r"\blogged in using\s+chatgpt\b", status):
+        return True
     return result.returncode == 0
 
 
