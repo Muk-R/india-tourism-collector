@@ -236,37 +236,17 @@ jobs:
         if: steps.recovery.outputs.diagnostic_only == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          node --input-type=module <<'NODE'
-          import { appendFileSync, readFileSync } from 'node:fs';
-          const config = readFileSync('wrangler.toml', 'utf8');
-          const workerName = config.match(/^name\s*=\s*"([a-z0-9_-]+)"/m)?.[1];
-          const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
-          const token = process.env.CLOUDFLARE_API_TOKEN;
-          if (!workerName || !accountId || !token) throw new Error('Worker baseline configuration is incomplete');
-          const endpoint = `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/scripts/${workerName}/deployments`;
-          const response = await fetch(endpoint, { headers: { Authorization: `Bearer ${token}` } });
-          if (!response.ok) throw new Error(`Could not read current Worker deployment metadata (HTTP ${response.status})`);
-          const body = await response.json();
-          if (body.success !== true || !Array.isArray(body.result?.deployments)) throw new Error('Cloudflare returned an invalid Worker deployment list');
-          const deployments = body.result.deployments.slice().sort((a, b) => Date.parse(b.created_on) - Date.parse(a.created_on));
-          const active = deployments[0];
-          if (!active || !Array.isArray(active.versions) || active.versions.length !== 1 || active.versions[0].percentage !== 100) {
-            throw new Error('Expected one active Worker version at 100%; refusing diagnostic rollout');
-          }
-          const versionId = active.versions[0].version_id;
-          if (!/^[0-9a-f-]{36}$/i.test(versionId || '')) throw new Error('Active Worker version ID is invalid');
-          appendFileSync(process.env.GITHUB_ENV, `ROLLBACK_VERSION_ID=${versionId}\nBASELINE_DEPLOYMENT_ID=${active.id}\n`);
-          appendFileSync(process.env.GITHUB_OUTPUT, `rollback_version_id=${versionId}\nbaseline_deployment_id=${active.id}\n`);
-          console.log('Captured exact active Worker version and 100% deployment before diagnostics.');
-          NODE
+          # Let the pinned Wrangler CLI resolve the account using the same existing
+          # authentication and config path used by Worker deployments. Keep its
+          # deployment JSON in the runner temp directory; never print it to logs.
+          pnpm exec wrangler deployments list --json --config wrangler.toml --name india-tourism-collector > "$RUNNER_TEMP/worker-deployments.json"
+          node scripts/record-worker-baseline.mjs record "$RUNNER_TEMP/worker-deployments.json" wrangler.toml
       - name: Start diagnostic log capture before deployment
         id: diagnostic_tail
         if: steps.recovery.outputs.diagnostic_only == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           log_file="$RUNNER_TEMP/localise-worker-tail.jsonl"
           pnpm exec wrangler tail --format pretty --search tourism_db_stage > "$log_file" 2>&1 &
@@ -288,10 +268,10 @@ jobs:
           exit 1
       - name: Deploy to the existing tourism pilot Worker
         id: deploy
+        if: steps.recovery.outputs.diagnostic_only != 'true' || (steps.diagnostic_baseline.outcome == 'success' && steps.diagnostic_tail.outcome == 'success')
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           DIAGNOSTIC_ONLY: ${{ steps.recovery.outputs.diagnostic_only }}
         run: |
           if [[ "$DIAGNOSTIC_ONLY" == "true" ]]; then
@@ -359,6 +339,15 @@ jobs:
           RAY_ID: ${{ steps.diagnostic_request.outputs.ray_id }}
         run: |
           if [[ -n "${TAIL_PID:-}" ]]; then kill "$TAIL_PID" 2>/dev/null || true; fi
+          if [[ -n "${TAIL_PID:-}" ]]; then wait "$TAIL_PID" 2>/dev/null || true; fi
+          if [[ -z "${DIAGNOSTIC_LOG_FILE:-}" || ! -f "$DIAGNOSTIC_LOG_FILE" ]]; then
+            echo 'No diagnostic tail log was created; diagnostic capture did not start.'
+            exit 0
+          fi
+          if [[ -z "${RAY_ID:-}" ]]; then
+            echo 'No request correlation ID was recorded; sanitized diagnostic output is unavailable.'
+            exit 0
+          fi
           node --input-type=module <<'NODE'
           import { readFileSync } from 'node:fs';
           const path = process.env.DIAGNOSTIC_LOG_FILE;
@@ -389,31 +378,14 @@ jobs:
         run: pnpm exec wrangler rollback "$ROLLBACK_VERSION_ID" --message "Restore exact pre-diagnostic Worker version"
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
       - name: Verify exact diagnostic rollback restoration
         if: always() && steps.recovery.outputs.diagnostic_only == 'true' && steps.diagnostic_rollback.outcome == 'success'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           EXPECTED_VERSION_ID: ${{ env.ROLLBACK_VERSION_ID }}
         run: |
-          node --input-type=module <<'NODE'
-          import { readFileSync } from 'node:fs';
-          const workerName = readFileSync('wrangler.toml', 'utf8').match(/^name\s*=\s*"([a-z0-9_-]+)"/m)?.[1];
-          const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
-          const token = process.env.CLOUDFLARE_API_TOKEN;
-          if (!workerName || !accountId || !token || !process.env.EXPECTED_VERSION_ID) throw new Error('Rollback verification configuration is incomplete');
-          const endpoint = `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/scripts/${workerName}/deployments`;
-          const response = await fetch(endpoint, { headers: { Authorization: `Bearer ${token}` } });
-          if (!response.ok) throw new Error(`Could not verify Worker restoration (HTTP ${response.status})`);
-          const body = await response.json();
-          if (body.success !== true || !Array.isArray(body.result?.deployments)) throw new Error('Cloudflare returned an invalid Worker deployment list during restoration verification');
-          const active = body.result.deployments.slice().sort((a, b) => Date.parse(b.created_on) - Date.parse(a.created_on))[0];
-          if (!active || active.versions?.length !== 1 || active.versions[0].version_id !== process.env.EXPECTED_VERSION_ID || active.versions[0].percentage !== 100) {
-            throw new Error('Active Worker deployment does not match the exact pre-diagnostic version at 100%');
-          }
-          console.log('Exact pre-diagnostic Worker version is restored at 100% traffic.');
-          NODE
+          pnpm exec wrangler deployments list --json --config wrangler.toml --name india-tourism-collector > "$RUNNER_TEMP/worker-deployments-after-rollback.json"
+          node scripts/record-worker-baseline.mjs verify "$RUNNER_TEMP/worker-deployments-after-rollback.json" wrangler.toml "$EXPECTED_VERSION_ID"
       - name: Verify live Worker API
         id: health
         if: steps.recovery.outputs.diagnostic_only != 'true'
@@ -463,4 +435,3 @@ jobs:
         run: pnpm exec wrangler rollback --message "Automatic rollback after failed pilot health check"
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}

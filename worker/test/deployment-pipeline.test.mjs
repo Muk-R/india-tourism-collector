@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
+import { configuredWorkerName, selectActiveRollbackTarget, verifyRollbackTarget } from '../scripts/record-worker-baseline.mjs';
 
 const root = new URL('../../', import.meta.url);
 
@@ -18,6 +19,15 @@ test('hosted Worker release workflow migrates isolated PostgreSQL/PostGIS before
   assert.match(workflow, /inputs\.recovery_release != true/);
   assert.match(workflow, /Confirm separately authorized recovery request/);
   assert.match(workflow, /environment: hyderabad-pilot/);
+  assert.match(workflow, /wrangler deployments list --json --config wrangler\.toml --name india-tourism-collector/);
+  assert.match(workflow, /node scripts\/record-worker-baseline\.mjs/);
+  assert.doesNotMatch(workflow, /CLOUDFLARE_ACCOUNT_ID:/);
+  assert.doesNotMatch(workflow, /api\.cloudflare\.com\/client\/v4\/accounts\/\$\{accountId\}\/workers\/scripts/);
+  assert.match(workflow, /No diagnostic tail log was created; diagnostic capture did not start\./);
+  assert.match(workflow, /No request correlation ID was recorded; sanitized diagnostic output is unavailable\./);
+  assert.match(workflow, /if: steps\.recovery\.outputs\.diagnostic_only != 'true' \|\| \(steps\.diagnostic_baseline\.outcome == 'success' && steps\.diagnostic_tail\.outcome == 'success'\)/);
+  assert.ok(workflow.indexOf('Record the exact active deployment before diagnostic rollout') < workflow.indexOf('Start diagnostic log capture before deployment'));
+  assert.ok(workflow.indexOf('Start diagnostic log capture before deployment') < workflow.indexOf('Deploy to the existing tourism pilot Worker'));
   assert.match(workflow, /https:\/\/india-tourism-collector\.promoacc123123\.workers\.dev/);
   assert.ok(workflow.indexOf('pnpm test') < workflow.indexOf('Check the current public API before uploading a new version'));
   assert.ok(workflow.indexOf('pnpm typecheck') < workflow.indexOf('Check the current public API before uploading a new version'));
@@ -36,4 +46,48 @@ test('hosted Worker release workflow migrates isolated PostgreSQL/PostGIS before
   assert.ok(workflow.indexOf('20261129_tourism_taxonomy.sql') > workflow.indexOf('20261126180000_heritage_fee_encoding.sql'));
   assert.match(fixtures, /Synthetic migration fixtures for an isolated CI database only/);
   assert.match(workflow, /if \[\[ "\$migration" == 'supabase\/migrations\/20261126164621_heritage_card_content_20261126\.sql' \]\]; then[\s\S]*?psql -v ON_ERROR_STOP=1 -f supabase\/tests\/heritage_content_fixtures\.sql/);
+});
+
+test('diagnostic baseline uses the configured Worker identity without requiring an account ID variable', () => {
+  const config = 'name = "india-tourism-collector"\ncompatibility_date = "2026-11-22"\n';
+  assert.equal(configuredWorkerName(config), 'india-tourism-collector');
+  assert.equal(configuredWorkerName('name = "different-worker"\n'), 'different-worker');
+});
+
+test('diagnostic baseline pins the latest single 100 percent Worker version', () => {
+  const deployments = [
+    { id: 'older-deployment', created_on: '2026-11-26T12:00:00Z', versions: [{ version_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', percentage: 100 }] },
+    { id: 'latest-deployment', created_on: '2026-11-27T12:00:00Z', versions: [{ version_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', percentage: 100 }] },
+  ];
+  assert.deepEqual(selectActiveRollbackTarget(deployments, 'india-tourism-collector'), {
+    workerName: 'india-tourism-collector',
+    versionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    deploymentId: 'latest-deployment',
+  });
+});
+
+test('diagnostic baseline refuses split traffic, malformed IDs and invalid metadata', () => {
+  assert.throws(() => selectActiveRollbackTarget([], 'india-tourism-collector'), /no Worker deployments/);
+  assert.throws(() => selectActiveRollbackTarget([
+    { id: 'split', created_on: '2026-11-27T12:00:00Z', versions: [
+      { version_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', percentage: 50 },
+      { version_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', percentage: 50 },
+    ] },
+  ], 'india-tourism-collector'), /one active Worker version at 100%/);
+  assert.throws(() => selectActiveRollbackTarget([
+    { id: 'bad-id', created_on: '2026-11-27T12:00:00Z', versions: [{ version_id: 'not-a-version-id', percentage: 100 }] },
+  ], 'india-tourism-collector'), /version ID is invalid/);
+  assert.throws(() => selectActiveRollbackTarget([
+    { id: 'bad-date', created_on: 'unknown', versions: [{ version_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', percentage: 100 }] },
+  ], 'india-tourism-collector'), /invalid deployment timestamps/);
+});
+
+test('diagnostic rollback verification requires the exact captured version', () => {
+  const deployments = [
+    { id: 'latest-deployment', created_on: '2026-11-27T12:00:00Z', versions: [{ version_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', percentage: 100 }] },
+  ];
+  assert.equal(verifyRollbackTarget(deployments, 'india-tourism-collector', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb').versionId,
+    'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+  assert.throws(() => verifyRollbackTarget(deployments, 'india-tourism-collector', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'),
+    /does not match the exact pre-diagnostic version/);
 });
