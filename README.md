@@ -20,6 +20,39 @@ Cloudflare Worker + Supabase ingestion backend for discovering tourist places ar
 - `worker/wrangler.toml`: Worker configuration. Add a real contact email to `USER_AGENT` before deployment.
 - `scripts/seed_cities.py`: imports GeoNames cities or a curated CSV. It reads `SUPABASE_URL` and `SUPABASE_SECRET_KEY` from the environment.
 - `scripts/run_batch.py`: sequentially calls the Worker in small batches.
+- `scripts/pilot_coordinator.py`: dependency-aware specialist task graph and resumable Codex worktree runner.
+
+## Rapid pilot coordination
+
+Configure `.codex/setup.sh` as the Codex Cloud environment setup command for this repository. It installs the pinned gstack revision into `$CODEX_HOME/vendor/gstack`, registers the Codex skills on each fresh environment, and uses an available system Chromium through gstack's supported `GSTACK_CHROMIUM_PATH` override. It skips the Playwright CDN bootstrap. Set `GSTACK_CHROMIUM_PATH` in the environment to the system browser path if agent shells do not inherit the startup command's export.
+
+The current cloud-environment control does not expose a way to change its setup command, so this repository-side setup script is ready but must be selected once in the Codex Cloud environment settings. The gstack bootstrap was executed in a fresh `HOME`/`CODEX_HOME`; all four required skills were present afterward. Chromium is available in the current image and browser testing also has a GitHub Actions installation path.
+
+Use the coordinator without external side effects first:
+
+```sh
+python scripts/pilot_coordinator.py plan
+python scripts/pilot_coordinator.py dry-run --run-id pilot-preflight
+```
+
+The dry run inventories PBF/SQLite/checkpoint files and gstack skill registrations, writes a JSON checkpoint under `.pilot/runs/`, and shows blocked dependencies. It never claims to run agents. To launch real specialist agents, use `python scripts/pilot_coordinator.py run` with the authenticated `codex` CLI and set `PILOT_ALLOW_PROVIDER_USAGE=1` only after approving provider usage. Each specialist gets its own `pilot/<run>/<agent>` branch and Git worktree; independent work runs in parallel, handoffs are checkpointed, duplicate task/input/base fingerprints are skipped, and bug repair is bounded to two retries after the first attempt.
+
+The task graph explicitly reuses a manifest whose extraction status is `complete`. It starts/resumes extraction only from `data/pilot/manifest.json` with an explicit `pending`, `in_progress`, or `resumable` state and verified SHA-256 dataset entries. A manifest has a non-empty `datasets` array (`path`, `sha256` per file), an `extraction.status`, and optional `stages` entries keyed by task ID. A `resumable` or `complete` stage also needs a repository path or explicitly allowed external `handoff_path` and matching `sha256`. External paths must be under `.pilot/allowed-data-roots.json` or `PILOT_ALLOWED_DATA_ROOTS`. Existing PBF, SQLite, or checkpoint files without that manifest block extraction so the coordinator cannot accidentally repeat work. Production writes, destructive work, paid providers, and final production deployment remain approval-gated; Codex agents are also instructed not to perform production actions. A local owner approval file can be supplied via `PILOT_APPROVAL_FILE` with `{"approved_actions":["paid_provider"]}` to release enrichment agents. No current production approval is present.
+
+On the Windows PC that holds Sessions B/C, connect those existing files without copying them:
+
+```powershell
+Set-Location C:\path\to\india-tourism-collector
+.\scripts\connect-existing-sessions.ps1 -SessionBRoot 'C:\path\to\dev\session-b-multicity' -SessionCRoot 'C:\path\to\dev\session-c-enrichment'
+```
+
+The script hashes files in place, writes only small ignored pointer manifests under `data/pilot/` and `.pilot/`, and runs a coordinator dry run. It records the existing Session B extraction as complete and Session C enrichment stages as resumable from the discovered database/checkpoint index. Do not point it at a repository to which the source session files should be committed; the manifest contains absolute local paths.
+
+`Rapid pilot CI` runs coordinator checks, Worker typechecking, and a real Chromium health-route smoke test in GitHub Actions. The Worker package pins pnpm `11.25.0` in `packageManager`; CI uses the same exact pnpm release and keeps `--frozen-lockfile`. The checked-in workspace config uses pnpm 11 fields, which pnpm 9 rejected as `packages field missing or empty`. System Chromium was available in this environment; the Playwright CDN returned 403, so CI installs its own pinned Playwright Chromium. An optional staging-city import runs only from `staging/**` pushes or an explicit workflow dispatch, checks the staging Supabase project ref, uses staging-only secrets, performs an idempotent upsert, and checks the result. Configure the `staging` environment with `STAGING_SUPABASE_URL`, `STAGING_SUPABASE_SECRET_KEY`, and `STAGING_SUPABASE_PROJECT_REF` before enabling it.
+
+To opt a reviewed owner-authored PR into GitHub auto-merge, the owner must apply the `pilot:merge` label and enable repository auto-merge. The workflow only requests squash auto-merge after coordinator, typecheck, and browser checks pass. The repository currently reports auto-merge disabled.
+
+See [the session inventory](docs/pilot-session-inventory.md) before importing any external worktree or checkpoint.
 
 ## 1. Prepare Supabase
 
