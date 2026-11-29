@@ -2,6 +2,7 @@
   "name": "india-tourism-collector",
   "version": "1.0.0",
   "private": true,
+  "packageManager": "pnpm@11.25.0",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",

@@ -5,6 +5,7 @@ worker/.env.production
 worker/.wrangler/
 worker/node_modules/
 worker/.pnpm-store/
+data/pilot/
 
 # Local rapid-pilot agent worktrees and resumable coordinator state
 .pilot/

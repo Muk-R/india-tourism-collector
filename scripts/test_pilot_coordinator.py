@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import pilot_coordinator as coordinator
 
@@ -97,6 +98,33 @@ class CoordinatorTests(unittest.TestCase):
                 self.assertFalse(path.with_suffix(".json.tmp").exists())
             finally:
                 coordinator.STATE_ROOT = prior
+
+    def test_config_rejects_unbounded_or_empty_execution_settings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "agents.json"
+            invalid = dict(self.config, max_parallel=0)
+            path.write_text(json.dumps(invalid))
+            with self.assertRaisesRegex(ValueError, "max_parallel"):
+                coordinator.load_config(path)
+            invalid = dict(self.config, retry_backoff_seconds=[])
+            path.write_text(json.dumps(invalid))
+            with self.assertRaisesRegex(ValueError, "retry_backoff_seconds"):
+                coordinator.load_config(path)
+
+    def test_external_dataset_requires_explicit_allowed_root(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            file = Path(temporary) / "session-c.sqlite3"
+            file.write_bytes(b"fixture")
+            allowed = coordinator.resolve_dataset_path(str(file), [Path(temporary)], "dataset")
+            self.assertEqual(allowed, file.resolve())
+            with self.assertRaisesRegex(ValueError, "configured data roots"):
+                coordinator.resolve_dataset_path(str(file), [], "dataset")
+
+    def test_codex_auth_probe_uses_cli_status_without_returning_credentials(self):
+        with patch.object(coordinator, "codex_executable", return_value="/usr/bin/codex"):
+            with patch.object(coordinator.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Logged in using ChatGPT", "")) as probe:
+                self.assertTrue(coordinator.codex_authenticated())
+                self.assertEqual(probe.call_args.args[0][-2:], ["login", "status"])
 
     def test_agent_source_changes_are_committed_for_integration(self):
         with tempfile.TemporaryDirectory() as temporary:

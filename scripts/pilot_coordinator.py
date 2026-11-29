@@ -49,6 +49,13 @@ class Task:
 
 def load_config(path: Path = CONFIG) -> tuple[dict[str, Any], list[Task]]:
     config = json.loads(path.read_text(encoding="utf-8"))
+    if type(config.get("max_parallel")) is not int or not 1 <= config["max_parallel"] <= 16:
+        raise ValueError("max_parallel must be an integer between 1 and 16")
+    if type(config.get("max_repair_attempts")) is not int or not 0 <= config["max_repair_attempts"] <= 5:
+        raise ValueError("max_repair_attempts must be an integer between 0 and 5")
+    backoffs = config.get("retry_backoff_seconds")
+    if not isinstance(backoffs, list) or not backoffs or any(not isinstance(value, (int, float)) or value < 0 for value in backoffs):
+        raise ValueError("retry_backoff_seconds must be a non-empty list of non-negative numbers")
     tasks = [
         Task(
             id=item["id"],
@@ -101,6 +108,58 @@ def run(command: list[str], *, cwd: Path = ROOT, check: bool = True) -> str:
     return completed.stdout.strip()
 
 
+def allowed_data_roots() -> list[Path]:
+    roots: list[Path] = []
+    configured = os.environ.get("PILOT_ALLOWED_DATA_ROOTS", "")
+    roots.extend(Path(value).expanduser().resolve() for value in configured.split(os.pathsep) if value)
+    local_config = ROOT / ".pilot" / "allowed-data-roots.json"
+    if local_config.is_file():
+        data = json.loads(local_config.read_text(encoding="utf-8"))
+        roots.extend(Path(value).expanduser().resolve() for value in data.get("roots", []))
+    return list(dict.fromkeys(roots))
+
+
+def resolve_dataset_path(value: str, roots: list[Path], label: str) -> Path:
+    candidate = Path(value).expanduser()
+    resolved = (candidate if candidate.is_absolute() else ROOT / candidate).resolve()
+    if not resolved.is_relative_to(ROOT.resolve()) and not any(resolved.is_relative_to(root) for root in roots):
+        raise ValueError(f"{label} is outside the repository and configured data roots: {value}")
+    if not resolved.is_file():
+        raise ValueError(f"{label} is missing: {value}")
+    return resolved
+
+
+def portable_path(path: Path) -> str:
+    try:
+        return str(path.relative_to(ROOT.resolve()))
+    except ValueError:
+        return str(path)
+
+
+def codex_executable() -> str | None:
+    return shutil.which("codex")
+
+
+def codex_command(arguments: list[str]) -> list[str]:
+    executable = codex_executable()
+    if not executable:
+        raise RuntimeError("Codex CLI is unavailable; refusing to simulate agent execution")
+    if os.name == "nt" and Path(executable).suffix.lower() in {".cmd", ".bat"}:
+        return ["cmd.exe", "/d", "/s", "/c", subprocess.list2cmdline([executable, *arguments])]
+    return [executable, *arguments]
+
+
+def codex_authenticated() -> bool:
+    executable = codex_executable()
+    if not executable:
+        return False
+    result = subprocess.run(
+        codex_command(["login", "status"]), cwd=ROOT, text=True,
+        capture_output=True, check=False,
+    )
+    return result.returncode == 0
+
+
 def inspect_inputs(config: dict[str, Any]) -> dict[str, Any]:
     data_root = ROOT / "data"
     pbf = sorted(str(path.relative_to(ROOT)) for path in data_root.rglob("*.pbf")) if data_root.exists() else []
@@ -115,6 +174,7 @@ def inspect_inputs(config: dict[str, Any]) -> dict[str, Any]:
         if path.is_file() and "checkpoint" in path.name.lower()
     ) if data_root.exists() else []
     manifest_path = ROOT / config["input_manifest"]
+    data_roots = allowed_data_roots()
     gstack = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "skills"
     skills = {
         name: (gstack / f"gstack-{name}" / "SKILL.md").is_file()
@@ -134,9 +194,7 @@ def inspect_inputs(config: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("data/pilot/manifest.json must list at least one checksummed dataset")
         dataset_hashes = []
         for dataset in datasets:
-            dataset_path = (ROOT / dataset["path"]).resolve()
-            if not dataset_path.is_relative_to(ROOT.resolve()) or not dataset_path.is_file():
-                raise ValueError(f"dataset path is missing or outside the repository: {dataset['path']}")
+            dataset_path = resolve_dataset_path(dataset["path"], data_roots, "dataset")
             expected = dataset.get("sha256")
             if not expected:
                 raise ValueError(f"dataset must have a sha256 checksum: {dataset['path']}")
@@ -151,6 +209,8 @@ def inspect_inputs(config: dict[str, Any]) -> dict[str, Any]:
         for task_id, stage in stages.items():
             if task_id not in {"data-extraction", "attraction-enrichment", "food-enrichment", "accommodation-enrichment"}:
                 raise ValueError(f"unknown data stage in manifest: {task_id}")
+            if not isinstance(stage, dict):
+                raise ValueError(f"stage entry must be an object: {task_id}")
             if stage.get("status") not in {"pending", "in_progress", "resumable", "complete"}:
                 raise ValueError(f"invalid status for manifest stage {task_id}")
             if stage["status"] in {"resumable", "complete"}:
@@ -158,16 +218,14 @@ def inspect_inputs(config: dict[str, Any]) -> dict[str, Any]:
                 expected = stage.get("sha256")
                 if not relative or not expected:
                     raise ValueError(f"{task_id} {stage['status']} stage requires a checksummed handoff")
-                handoff_path = (ROOT / relative).resolve()
-                if not handoff_path.is_relative_to(ROOT.resolve()) or not handoff_path.is_file():
-                    raise ValueError(f"missing or out-of-repository handoff for {task_id}: {relative}")
+                handoff_path = resolve_dataset_path(relative, data_roots, f"{task_id} handoff")
                 with handoff_path.open("rb") as handoff_file:
                     actual = hashlib.file_digest(handoff_file, "sha256").hexdigest()
                 if actual != expected:
                     raise ValueError(f"handoff checksum mismatch for {task_id}: {relative}")
                 stage_handoffs[task_id] = {
                     "status": stage["status"],
-                    "path": str(handoff_path.relative_to(ROOT)),
+                    "path": portable_path(handoff_path),
                     "sha256": actual,
                 }
         input_digest = hashlib.sha256(manifest_bytes + "".join(dataset_hashes).encode()).hexdigest()
@@ -191,7 +249,9 @@ def inspect_inputs(config: dict[str, Any]) -> dict[str, Any]:
         "checkpoints": checkpoints,
         "gstack_skills": skills,
         "chromium": chromium,
-        "codex_cli": shutil.which("codex"),
+        "codex_cli": codex_executable(),
+        "codex_auth": "authenticated" if codex_authenticated() else "not_authenticated",
+        "allowed_data_roots": [str(path) for path in data_roots],
         "approved_actions": approvals,
         "protected_actions_enabled": sorted(PROTECTED & set(approvals)),
     }
@@ -247,12 +307,17 @@ def schedule(config: dict[str, Any], tasks: list[Task], inputs: dict[str, Any]) 
     return rows
 
 
+def write_json_atomic(destination: Path, state: dict[str, Any]) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_suffix(destination.suffix + ".tmp")
+    temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temporary, destination)
+
+
 def write_checkpoint(run_id: str, state: dict[str, Any]) -> Path:
     STATE_ROOT.mkdir(parents=True, exist_ok=True)
     destination = STATE_ROOT / f"{run_id}.json"
-    temporary = destination.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(temporary, destination)
+    write_json_atomic(destination, state)
     return destination
 
 
@@ -302,7 +367,7 @@ def commit_agent_changes(worktree: Path, task: Task) -> bool:
         path = Path(name)
         if (
             name.startswith(".pilot/")
-            or name.startswith("data/") and name != "data/pilot/manifest.json"
+            or name.startswith("data/")
             or "checkpoint" in path.name.lower()
             or path.suffix.lower() in {".pbf", ".sqlite", ".sqlite3", ".db"}
             or path.name.lower().startswith((".env", ".dev.vars"))
@@ -356,6 +421,23 @@ def execute_task(
             run(["git", "worktree", "add", "-b", branch, str(worktree), integration_branch])
     output = worktree / ".pilot-handoff.md"
     persisted_handoff = STATE_ROOT / safe_run / f"{task.id}.md"
+    task_checkpoint = STATE_ROOT / safe_run / f"{task.id}.json"
+    if task_checkpoint.is_file():
+        recovered = json.loads(task_checkpoint.read_text(encoding="utf-8"))
+        if (
+            recovered.get("fingerprint") == fingerprint
+            and recovered.get("status") in {"handoff_saved", "complete"}
+            and persisted_handoff.is_file()
+        ):
+            if recovered["status"] == "handoff_saved":
+                commit_agent_changes(worktree, task)
+                recovered["status"] = "complete"
+                write_json_atomic(task_checkpoint, recovered)
+            return {
+                "task": task.id, "status": "complete", "branch": branch,
+                "fingerprint": fingerprint, "attempts": recovered.get("attempts", 1),
+                "handoff": str(persisted_handoff), "recovered": True,
+            }
     max_attempts = config["max_repair_attempts"] + 1 if task.id == "bug-fixing" else 2
     state_path = STATE_ROOT / f"{safe_run}.json"
     prior: dict[str, Any] = {}
@@ -365,18 +447,16 @@ def execute_task(
     if prior_task.get("fingerprint") == fingerprint and prior_task.get("status") == "complete":
         return {"task": task.id, "status": "deduplicated", "branch": branch, "fingerprint": fingerprint}
 
-    codex = shutil.which("codex")
-    if not codex:
-        raise RuntimeError("Codex CLI is unavailable; refusing to simulate agent execution")
+    codex_executable()
     prompt = prompt_for(task, dependency_handoffs, input_manifest)
     for attempt in range(1, max_attempts + 1):
         if output.exists():
             output.unlink()
-        cmd = [
-            codex, "exec", "--json", "--sandbox", "workspace-write",
+        cmd = codex_command([
+            "exec", "--json", "--sandbox", "workspace-write",
             "--ask-for-approval", "never", "--ephemeral", "-C", str(worktree),
             "-o", str(output), prompt,
-        ]
+        ])
         completed = subprocess.run(cmd, text=True, capture_output=True, check=False)
         if completed.returncode == 0:
             if not output.is_file() or not output.read_text(encoding="utf-8").strip():
@@ -385,10 +465,20 @@ def execute_task(
                 )
                 continue
             handoff_text = output.read_text(encoding="utf-8")
+            handoff_temporary = persisted_handoff.with_suffix(".md.tmp")
+            handoff_temporary.parent.mkdir(parents=True, exist_ok=True)
+            handoff_temporary.write_text(handoff_text, encoding="utf-8")
+            os.replace(handoff_temporary, persisted_handoff)
+            write_json_atomic(task_checkpoint, {
+                "task": task.id, "status": "handoff_saved", "branch": branch,
+                "fingerprint": fingerprint, "attempts": attempt,
+            })
             output.unlink()
             commit_agent_changes(worktree, task)
-            persisted_handoff.parent.mkdir(parents=True, exist_ok=True)
-            persisted_handoff.write_text(handoff_text, encoding="utf-8")
+            write_json_atomic(task_checkpoint, {
+                "task": task.id, "status": "complete", "branch": branch,
+                "fingerprint": fingerprint, "attempts": attempt,
+            })
             result = {
                 "task": task.id, "status": "complete", "branch": branch,
                 "fingerprint": fingerprint, "attempts": attempt,
@@ -406,7 +496,7 @@ def execute_task(
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
-    config, tasks = load_config()
+    config, tasks = load_config(Path(args.config) if args.config else CONFIG)
     for wave_number, wave in enumerate(levels(tasks), start=1):
         print(f"wave {wave_number}: " + ", ".join(task.id for task in wave))
     print(f"parallel limit: {config['max_parallel']}; repair attempts: {config['max_repair_attempts']}")
@@ -415,7 +505,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 
 def cmd_dry_run(args: argparse.Namespace) -> int:
-    config, tasks = load_config()
+    config, tasks = load_config(Path(args.config) if args.config else CONFIG)
     inputs = inspect_inputs(config)
     plan = schedule(config, tasks, inputs)
     run_id = validate_run_id(args.run_id, "dry")
@@ -438,12 +528,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     if os.environ.get("PILOT_ALLOW_PROVIDER_USAGE") != "1":
         print("Set PILOT_ALLOW_PROVIDER_USAGE=1 after owner approval before using Codex provider capacity.", file=sys.stderr)
         return 2
-    config, tasks = load_config()
+    config, tasks = load_config(Path(args.config) if args.config else CONFIG)
     inputs = inspect_inputs(config)
     plan = schedule(config, tasks, inputs)
     ready = {task_id for wave in plan for task_id in wave["ready"]}
     if not ready:
         print("No runnable agents: inspect the dataset handoff and approval gates.", file=sys.stderr)
+        return 2
+    if not codex_authenticated():
+        print("Codex CLI authentication is unavailable; run `codex login` before launching agents.", file=sys.stderr)
         return 2
     run_id = validate_run_id(args.run_id, "run")
     base_sha = inputs["head"]
@@ -474,6 +567,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     for task_id, stage in inputs.get("stage_handoffs", {}).items():
         if stage["status"] == "complete":
             handoffs[task_id] = stage["path"]
+    def persist_run_state() -> None:
+        write_checkpoint(run_id, {
+            "run_id": run_id, "mode": "executed", "base": base_sha,
+            "integration_branch": integration_branch, "inputs": inputs,
+            "tasks": task_states, "completed_handoffs": handoffs,
+        })
+
     for wave in levels(tasks):
         eligible = [
             task for task in wave
@@ -483,6 +583,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         ]
         if not eligible:
             continue
+        for task in eligible:
+            task_states[task.id] = {
+                "task": task.id, "status": "running",
+                "branch": f"pilot/{re.sub(r'[^a-zA-Z0-9._-]', '-', run_id)}/{task.id}",
+            }
+        persist_run_state()
         with concurrent.futures.ThreadPoolExecutor(max_workers=config["max_parallel"]) as pool:
             futures = {
                 pool.submit(
@@ -496,36 +602,35 @@ def cmd_run(args: argparse.Namespace) -> int:
                     inputs["manifest"] or "", inputs["input_digest"], config,
                 ): task for task in eligible
             }
-            results = [future.result() for future in concurrent.futures.as_completed(futures)]
-        for result in results:
-            task_states[result["task"]] = result
-            if result["status"] not in {"complete", "deduplicated"}:
-                continue
-            branch = result["branch"]
-            merge = subprocess.run(
-                ["git", "-C", str(integration_path), "merge", "--no-edit", branch],
-                text=True, capture_output=True, check=False,
-            )
-            if merge.returncode:
-                result["status"] = "integration-conflict"
-                result["error"] = merge.stderr[-2000:]
-                continue
-            handoffs[result["task"]] = result["handoff"]
-            if result["status"] == "complete":
-                completions_path = STATE_ROOT / "completions.json"
-                completions = json.loads(completions_path.read_text(encoding="utf-8")) if completions_path.exists() else {}
-                completions[result["fingerprint"]] = {
-                    key: value for key, value in result.items() if key != "events_log"
-                }
-                temporary = completions_path.with_suffix(".json.tmp")
-                temporary.write_text(json.dumps(completions, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-                os.replace(temporary, completions_path)
-        checkpoint = {
-            "run_id": run_id, "mode": "executed", "base": base_sha,
-            "integration_branch": integration_branch, "inputs": inputs,
-            "tasks": task_states, "completed_handoffs": handoffs,
-        }
-        write_checkpoint(run_id, checkpoint)
+            for future in concurrent.futures.as_completed(futures):
+                task = futures[future]
+                try:
+                    result = future.result()
+                except Exception as error:  # checkpoint failed agent futures without losing sibling results
+                    result = {
+                        "task": task.id, "status": "failed",
+                        "branch": f"pilot/{re.sub(r'[^a-zA-Z0-9._-]', '-', run_id)}/{task.id}",
+                        "error": str(error)[-2000:],
+                    }
+                task_states[result["task"]] = result
+                if result["status"] in {"complete", "deduplicated"}:
+                    merge = subprocess.run(
+                        ["git", "-C", str(integration_path), "merge", "--no-edit", result["branch"]],
+                        text=True, capture_output=True, check=False,
+                    )
+                    if merge.returncode:
+                        result["status"] = "integration-conflict"
+                        result["error"] = merge.stderr[-2000:]
+                    else:
+                        handoffs[result["task"]] = result["handoff"]
+                        if result["status"] == "complete" and result.get("fingerprint"):
+                            completions_path = STATE_ROOT / "completions.json"
+                            completions = json.loads(completions_path.read_text(encoding="utf-8")) if completions_path.exists() else {}
+                            completions[result["fingerprint"]] = {
+                                key: value for key, value in result.items() if key != "events_log"
+                            }
+                            write_json_atomic(completions_path, completions)
+                persist_run_state()
     print(json.dumps({"run_id": run_id, "tasks": task_states, "integration_branch": integration_branch}, indent=2))
     return 0 if all(task_states.get(task_id, {}).get("status") in {"complete", "deduplicated"} for task_id in ready) else 1
 
@@ -533,12 +638,16 @@ def cmd_run(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("plan", help="print the dependency graph without running agents").set_defaults(func=cmd_plan)
+    plan = sub.add_parser("plan", help="print the dependency graph without running agents")
+    plan.add_argument("--config")
+    plan.set_defaults(func=cmd_plan)
     dry = sub.add_parser("dry-run", help="inspect actual inputs and record a non-agent checkpoint")
     dry.add_argument("--run-id")
+    dry.add_argument("--config")
     dry.set_defaults(func=cmd_dry_run)
     execute = sub.add_parser("run", help="launch real Codex agents in per-task Git worktrees")
     execute.add_argument("--run-id")
+    execute.add_argument("--config")
     execute.set_defaults(func=cmd_run)
     args = parser.parse_args()
     try:
