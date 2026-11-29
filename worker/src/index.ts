@@ -20,6 +20,7 @@ interface Env {
   SUPABASE_SECRET_KEY: string;
   SUPABASE_PROJECT_REF?: string;
   DB_DIAGNOSTICS?: string;
+  DB_DIAGNOSTICS_RESPONSE?: string;
   ALLOW_LOCAL_HTTP?: string;
   ADMIN_TOKEN: string;
   ADMIN_ACTOR_ID?: string;
@@ -163,11 +164,62 @@ export async function fetchWithRetry(
 }
 
 
-type DbDiagnosticContext = { requestId: string; operation: "public_cities" | "public_places" };
+type DbDiagnosticContext = {
+  requestId: string;
+  operation: "public_cities" | "public_places";
+  events?: Record<string, unknown>[];
+};
 
 function emitDbDiagnostic(env: Env, context: DbDiagnosticContext | undefined, stage: string, details: Record<string, unknown> = {}) {
   if (env.DB_DIAGNOSTICS !== "true" || !context) return;
-  console.log("tourism_db_stage", JSON.stringify({ request_id: context.requestId, operation: context.operation, stage, ...details }));
+  const event = { request_id: context.requestId, operation: context.operation, stage, ...details };
+  context.events?.push(event);
+  console.log("tourism_db_stage", JSON.stringify(event));
+}
+
+function safeDiagnosticStages(events: Record<string, unknown>[] = []) {
+  const allowedStages = new Set([
+    "bindings", "url_validation", "credential_format", "fetch_start", "fetch_exception",
+    "upstream_response", "response_parse_failure", "configuration_failure", "request_failure",
+  ]);
+  const allowedCategories = new Set([
+    "success", "http_error", "timeout", "dns", "connection", "tls", "fetch_type_error",
+    "network_exception", "unknown_exception", "invalid_url", "invalid_expected_project_ref",
+    "project_mismatch", "required_binding_missing", "invalid_json",
+  ]);
+  const allowedKinds = new Set([
+    "postgrest_http", "fetch_or_configuration", "invalid_upstream_json", "database_request",
+    "sb_secret", "legacy_jwt", "other", "missing",
+  ]);
+  return events.flatMap((event) => {
+    if (!allowedStages.has(String(event.stage))) return [];
+    const row: Record<string, unknown> = {
+      request_id: typeof event.request_id === "string" ? event.request_id : undefined,
+      operation: ["public_cities", "public_places"].includes(String(event.operation)) ? event.operation : undefined,
+      stage: event.stage,
+    };
+    for (const key of [
+      "supabase_url_present", "supabase_secret_key_present", "valid", "project_match",
+      "expected_project_ref_configured", "format_valid",
+    ]) if (typeof event[key] === "boolean") row[key] = event[key];
+    if (allowedKinds.has(String(event.kind))) row.kind = event.kind;
+    if (allowedCategories.has(String(event.category))) row.category = event.category;
+    if (event.stage === "fetch_start" && ["GET", "POST", "PUT", "PATCH", "DELETE"].includes(String(event.method))) row.method = event.method;
+    if (event.stage === "fetch_start" && event.upstream === "supabase_rest") row.upstream = event.upstream;
+    if (Number.isInteger(event.status) && Number(event.status) >= 100 && Number(event.status) <= 599) row.status = event.status;
+    if (typeof event.code === "string" && /^[A-Z0-9]{4,16}$/.test(event.code)) row.code = event.code;
+    return [row];
+  });
+}
+
+function isVersionUrlRequest(request: Request) {
+  const host = new URL(request.url).hostname.toLowerCase();
+  return /^localise-db-diag-[a-z0-9-]+-india-tourism-collector\.[a-z0-9-]+\.workers\.dev$/.test(host);
+}
+
+function diagnosticFailureResponse(request: Request, env: Env, message: string, error: unknown, context: DbDiagnosticContext) {
+  if (env.DB_DIAGNOSTICS_RESPONSE !== "true" || env.DB_DIAGNOSTICS !== "true" || !isVersionUrlRequest(request)) return null;
+  return json({ error: message, diagnostic: safeDatabaseDiagnostic(error), stages: safeDiagnosticStages(context.events) }, 502);
 }
 
 function diagnosticRequestId(request: Request): string {
@@ -1239,7 +1291,11 @@ export default {
     if (url.pathname === "/health") return json({ ok: true, service: "india-tourism-collector" });
 
     if (url.pathname === "/public/cities" && request.method === "GET") {
-      const diagnostic = { requestId: diagnosticRequestId(request), operation: "public_cities" as const };
+      const diagnostic = {
+        requestId: diagnosticRequestId(request),
+        operation: "public_cities" as const,
+        events: env.DB_DIAGNOSTICS_RESPONSE === "true" ? [] : undefined,
+      };
       try {
         return json(
           await db(
@@ -1252,6 +1308,8 @@ export default {
       } catch (error) {
         emitDbDiagnostic(env, diagnostic, "request_failure", safeDatabaseDiagnostic(error));
         console.error("public_cities_upstream_failure", safeDatabaseDiagnostic(error));
+        const diagnosticResponse = diagnosticFailureResponse(request, env, "Tourism data service unavailable.", error, diagnostic);
+        if (diagnosticResponse) return diagnosticResponse;
         return json({ error: "Tourism data service unavailable." }, 502);
       }
     }
@@ -1270,7 +1328,11 @@ export default {
       }
       const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.min(100, requestedLimit)) : 100;
       let rows: unknown;
-      const diagnostic = { requestId: diagnosticRequestId(request), operation: "public_places" as const };
+      const diagnostic = {
+        requestId: diagnosticRequestId(request),
+        operation: "public_places" as const,
+        events: env.DB_DIAGNOSTICS_RESPONSE === "true" ? [] : undefined,
+      };
       try {
         rows = await db(
           env,
@@ -1281,6 +1343,8 @@ export default {
       } catch (error) {
         emitDbDiagnostic(env, diagnostic, "request_failure", safeDatabaseDiagnostic(error));
         console.error("public_places_upstream_failure", safeDatabaseDiagnostic(error));
+        const diagnosticResponse = diagnosticFailureResponse(request, env, "Tourism places service unavailable.", error, diagnostic);
+        if (diagnosticResponse) return diagnosticResponse;
         return json({ error: "Tourism places service unavailable." }, 502);
       }
       const publicRows = (Array.isArray(rows) ? rows : []).map((row: any) => {
@@ -1535,3 +1599,4 @@ export default {
     return json({ error: "Not found" }, 404);
   },
 };
+

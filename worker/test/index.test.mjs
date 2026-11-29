@@ -529,6 +529,43 @@ test("public cities report only sanitized upstream failure diagnostics", async (
   }
 });
 
+test("diagnostic response is limited to uploaded Version URLs and contains only safe stage metadata", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    code: "PGRST204", message: "private schema detail", detail: "private row data", hint: "private hint",
+  }), { status: 400, headers: { "Content-Type": "application/json" } });
+  try {
+    const env = {
+      SUPABASE_URL: "https://vsfbwesxskkveaevujnj.supabase.co",
+      SUPABASE_SECRET_KEY: "private-secret-value",
+      SUPABASE_PROJECT_REF: "vsfbwesxskkveaevujnj",
+      DB_DIAGNOSTICS: "true",
+      DB_DIAGNOSTICS_RESPONSE: "true",
+    };
+    const preview = await worker.fetch(new Request(
+      "https://localise-db-diag-46232475529-india-tourism-collector.promoacc123123.workers.dev/public/cities",
+      { headers: { "cf-ray": "a61f78ef0d388fda-IAD" } },
+    ), env);
+    assert.equal(preview.status, 502);
+    const body = await preview.json();
+    assert.equal(body.diagnostic.kind, "postgrest_http");
+    assert.deepEqual(body.stages.map(({ stage }) => stage), [
+      "bindings", "url_validation", "credential_format", "fetch_start", "upstream_response", "request_failure",
+    ]);
+    assert.equal(body.stages.find(({ stage }) => stage === "upstream_response").code, "PGRST204");
+    assert.doesNotMatch(JSON.stringify(body), /private-secret-value|private schema detail|private row data|private hint|supabase\.co/);
+
+    const production = await worker.fetch(new Request(
+      "https://india-tourism-collector.promoacc123123.workers.dev/public/cities",
+      { headers: { "cf-ray": "a61f78ef0d388fda-IAD" } },
+    ), env);
+    assert.deepEqual(await production.json(), { error: "Tourism data service unavailable." });
+    assert.equal(production.status, 502);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("diagnostic candidate logs safe connection stages and verifies the expected Supabase project", async () => {
   const originalFetch = globalThis.fetch;
   const originalConsoleLog = console.log;
@@ -714,3 +751,4 @@ test("admin stats paginate the new cycle queue beyond the PostgREST 1000-row win
     globalThis.fetch = originalFetch;
   }
 });
+

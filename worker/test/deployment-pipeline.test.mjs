@@ -21,10 +21,21 @@ test('hosted Worker release workflow migrates isolated PostgreSQL/PostGIS before
   assert.match(workflow, /Confirm separately authorized recovery request/);
   assert.match(workflow, /environment: hyderabad-pilot/);
   assert.match(workflow, /wrangler deployments list --json --config wrangler\.toml --name india-tourism-collector/);
-  assert.match(workflow, /wrangler tail --format json --search tourism_db_stage/);
+  assert.match(workflow, /wrangler tail --format json > "\$log_file" 2>&1/);
+  assert.match(workflow, /diagnostic_preview:[\s\S]*?type: boolean[\s\S]*?default: false/);
+  assert.match(workflow, /workflow_dispatch' && github\.ref == 'refs\/heads\/fix\/worker-db-diagnostic-capture' && inputs\.diagnostic_preview == true/);
+  assert.match(workflow, /inputs\.diagnostic_preview != true && \(\(github\.ref/);
+  assert.match(workflow, /inputs\.recovery_release != true && inputs\.diagnostic_preview != true/);
+  assert.doesNotMatch(workflow, /wrangler tail --format json --search/);
   assert.match(workflow, /node scripts\/capture-worker-diagnostics\.mjs wait/);
   assert.match(workflow, /node scripts\/capture-worker-diagnostics\.mjs print/);
   assert.doesNotMatch(workflow, /wrangler tail --format pretty/);
+  const diagnosticPreviewJob = workflow.split('  diagnostic-preview:')[1].split('  deploy:')[0];
+  assert.match(diagnosticPreviewJob, /wrangler versions upload --keep-vars/);
+  assert.match(diagnosticPreviewJob, /--var DB_DIAGNOSTICS_RESPONSE:true/);
+  assert.match(diagnosticPreviewJob, /Make one read-only GET to the diagnostic Version URL/);
+  assert.match(diagnosticPreviewJob, /Verify active traffic stayed on the captured baseline version/);
+  assert.doesNotMatch(diagnosticPreviewJob, /wrangler deploy\s|wrangler rollback/);
   assert.match(workflow, /node scripts\/record-worker-baseline\.mjs/);
   assert.doesNotMatch(workflow, /CLOUDFLARE_ACCOUNT_ID:/);
   assert.doesNotMatch(workflow, /api\.cloudflare\.com\/client\/v4\/accounts\/\$\{accountId\}\/workers\/scripts/);
@@ -143,3 +154,4 @@ test('diagnostic rollback verification requires the exact captured version', () 
   assert.throws(() => verifyRollbackTarget(deployments, 'india-tourism-collector', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'),
     /does not match the exact pre-diagnostic version/);
 });
+
