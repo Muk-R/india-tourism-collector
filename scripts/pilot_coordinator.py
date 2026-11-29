@@ -122,7 +122,10 @@ def allowed_data_roots() -> list[Path]:
 def resolve_dataset_path(value: str, roots: list[Path], label: str) -> Path:
     candidate = Path(value).expanduser()
     resolved = (candidate if candidate.is_absolute() else ROOT / candidate).resolve()
-    if not resolved.is_relative_to(ROOT.resolve()) and not any(resolved.is_relative_to(root) for root in roots):
+    normalized_roots = [root.expanduser().resolve() for root in roots]
+    if not resolved.is_relative_to(ROOT.resolve()) and not any(
+        resolved.is_relative_to(root) for root in normalized_roots
+    ):
         raise ValueError(f"{label} is outside the repository and configured data roots: {value}")
     if not resolved.is_file():
         raise ValueError(f"{label} is missing: {value}")
@@ -137,6 +140,10 @@ def portable_path(path: Path) -> str:
 
 
 def codex_executable() -> str | None:
+    # On Windows, PATH can resolve the PowerShell shim (codex.ps1) before the
+    # npm command shim. subprocess cannot execute a .ps1 file directly.
+    if os.name == "nt":
+        return shutil.which("codex.cmd") or shutil.which("codex.exe") or shutil.which("codex.bat")
     return shutil.which("codex")
 
 
@@ -184,6 +191,8 @@ def inspect_inputs(config: dict[str, Any]) -> dict[str, Any]:
     manifest = None
     input_digest = "no-manifest"
     stage_handoffs: dict[str, dict[str, str]] = {}
+    manifest_datasets: list[dict[str, Any]] = []
+    manifest_hashes: dict[Path, str] = {}
     if manifest_path.is_file():
         manifest_bytes = manifest_path.read_bytes()
         manifest = json.loads(manifest_bytes)
@@ -203,6 +212,13 @@ def inspect_inputs(config: dict[str, Any]) -> dict[str, Any]:
             if digest != expected:
                 raise ValueError(f"dataset checksum mismatch: {dataset['path']}")
             dataset_hashes.append(digest)
+            manifest_hashes[dataset_path] = digest
+            manifest_datasets.append({
+                "path": portable_path(dataset_path),
+                "sha256": digest,
+                "source": str(dataset.get("source", "registered")),
+                "size_bytes": dataset_path.stat().st_size,
+            })
         stages = manifest.get("stages", {})
         if not isinstance(stages, dict):
             raise ValueError("manifest stages must be a task-id object")
@@ -228,6 +244,43 @@ def inspect_inputs(config: dict[str, Any]) -> dict[str, Any]:
                     "path": portable_path(handoff_path),
                     "sha256": actual,
                 }
+    # The Session C handoff index catalogs resumable outputs that are not all
+    # datasets themselves (for example Markdown/JSON result checkpoints).
+    # Validate those checksums too and include them in runtime discovery.
+    indexed_checkpoints: set[str] = set()
+    for handoff in stage_handoffs.values():
+        handoff_path = resolve_dataset_path(handoff["path"], data_roots, "stage handoff")
+        if handoff_path.name.lower() != "session-c-handoff-index.json":
+            continue
+        index = json.loads(handoff_path.read_text(encoding="utf-8"))
+        for checkpoint in index.get("checkpoints", []):
+            checkpoint_path = resolve_dataset_path(checkpoint["path"], data_roots, "checkpoint")
+            expected = checkpoint.get("sha256")
+            if not expected:
+                raise ValueError(f"checkpoint must have a sha256 checksum: {checkpoint['path']}")
+            actual = manifest_hashes.get(checkpoint_path)
+            if actual is None:
+                with checkpoint_path.open("rb") as checkpoint_file:
+                    actual = hashlib.file_digest(checkpoint_file, "sha256").hexdigest()
+            if actual != expected:
+                raise ValueError(f"checkpoint checksum mismatch: {checkpoint['path']}")
+            indexed_checkpoints.add(portable_path(checkpoint_path))
+        for database in index.get("databases", []):
+            database_path = resolve_dataset_path(database, data_roots, "checkpoint database")
+            if database_path not in manifest_hashes:
+                with database_path.open("rb") as database_file:
+                    manifest_hashes[database_path] = hashlib.file_digest(database_file, "sha256").hexdigest()
+    discovered_files: dict[str, set[str]] = {"pbf": set(pbf), "sqlite": set(sqlite), "checkpoints": set(checkpoints)}
+    for dataset in manifest_datasets:
+        path = Path(dataset["path"])
+        if path.suffix.lower() == ".pbf":
+            discovered_files["pbf"].add(dataset["path"])
+        elif path.suffix.lower() in {".sqlite", ".sqlite3", ".db"}:
+            discovered_files["sqlite"].add(dataset["path"])
+        if "checkpoint" in path.name.lower():
+            discovered_files["checkpoints"].add(dataset["path"])
+    discovered_files["checkpoints"].update(indexed_checkpoints)
+    if manifest is not None:
         input_digest = hashlib.sha256(manifest_bytes + "".join(dataset_hashes).encode()).hexdigest()
     approval_file = os.environ.get("PILOT_APPROVAL_FILE")
     approvals: list[str] = []
@@ -244,9 +297,10 @@ def inspect_inputs(config: dict[str, Any]) -> dict[str, Any]:
         "manifest_extraction_state": (manifest or {}).get("extraction", {}).get("status"),
         "input_digest": input_digest,
         "stage_handoffs": stage_handoffs,
-        "pbf_files": pbf,
-        "sqlite_files": sqlite,
-        "checkpoints": checkpoints,
+        "datasets": manifest_datasets,
+        "pbf_files": sorted(discovered_files["pbf"]),
+        "sqlite_files": sorted(discovered_files["sqlite"]),
+        "checkpoints": sorted(discovered_files["checkpoints"]),
         "gstack_skills": skills,
         "chromium": chromium,
         "codex_cli": codex_executable(),
@@ -321,7 +375,7 @@ def write_checkpoint(run_id: str, state: dict[str, Any]) -> Path:
     return destination
 
 
-def prompt_for(task: Task, dependencies: dict[str, str], input_manifest: str) -> str:
+def prompt_for(task: Task, dependencies: dict[str, str], input_manifest: str, output_dir: Path) -> str:
     refs = "\n".join(f"- {key}: {value}" for key, value in sorted(dependencies.items())) or "- none"
     return f"""You are the {task.name} specialist on the Localise rapid pilot.
 
@@ -332,6 +386,10 @@ Repository constraints:
 - Read README.md, repository rules, existing workflows, and relevant tests first.
 - Preserve existing progress, PBF/SQLite files, extraction/enrichment checkpoints, and attribution.
 - Never repeat a completed extraction or enrichment batch.
+- Use free, authorized sources only (OpenStreetMap, Wikidata, Wikipedia, and official tourism sources); do not use paid-provider APIs or purchase credits.
+- Process Hyderabad first, then continue with other cities only after Hyderabad's eligible records are handled.
+- Treat every shared source SQLite database as read-only. Write enrichment results only under PILOT_OUTPUT_DIR in task-specific JSONL or SQLite files; never open a shared database for writing.
+- Integration is serialized after verification. Only the integration task may combine isolated outputs, and it must not modify a production database.
 - Do not write production data, run destructive operations, or deploy production.
 - Do not invoke paid providers unless the task has its explicit owner-approval gate; no paid-provider credentials are passed by default.
 - Make focused edits only in this isolated task worktree. Do not push or merge branches.
@@ -343,6 +401,7 @@ Completed dependency handoffs:
 {refs}
 
 Complete the assigned scope, save a concise handoff as your final response, and leave unverified facts unresolved.
+Isolated output directory: {output_dir}
 """
 
 
@@ -384,6 +443,7 @@ def commit_agent_changes(worktree: Path, task: Task) -> bool:
         path = Path(name)
         if (
             name.startswith(".pilot/")
+            or name.startswith(".pilot-agent-output/")
             or name.startswith("data/")
             or "checkpoint" in path.name.lower()
             or path.suffix.lower() in {".pbf", ".sqlite", ".sqlite3", ".db"}
@@ -453,7 +513,9 @@ def execute_task(
             return {
                 "task": task.id, "status": "complete", "branch": branch,
                 "fingerprint": fingerprint, "attempts": recovered.get("attempts", 1),
-                "handoff": str(persisted_handoff), "recovered": True,
+                "handoff": str(persisted_handoff),
+                "output_dir": recovered.get("output_dir", str(worktree / ".pilot-agent-output")),
+                "recovered": True,
             }
     max_attempts = config["max_repair_attempts"] + 1 if task.id == "bug-fixing" else 2
     state_path = STATE_ROOT / f"{safe_run}.json"
@@ -465,15 +527,19 @@ def execute_task(
         return {"task": task.id, "status": "deduplicated", "branch": branch, "fingerprint": fingerprint}
 
     codex_executable()
-    prompt = prompt_for(task, dependency_handoffs, input_manifest)
+    output_dir = worktree / ".pilot-agent-output"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    prompt = prompt_for(task, dependency_handoffs, input_manifest, output_dir)
     for attempt in range(1, max_attempts + 1):
         if output.exists():
             output.unlink()
         cmd = codex_command([
-            "exec", "--json", "--approve-for-me", "--ephemeral", "-C", str(worktree),
+            "exec", "--json", "--sandbox", "workspace-write", "--approve-for-me", "--ephemeral", "-C", str(worktree),
             "-o", str(output), prompt,
         ])
-        completed = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        agent_env = os.environ.copy()
+        agent_env["PILOT_OUTPUT_DIR"] = str(output_dir)
+        completed = subprocess.run(cmd, text=True, capture_output=True, check=False, env=agent_env)
         if completed.returncode == 0:
             if not output.is_file() or not output.read_text(encoding="utf-8").strip():
                 completed = subprocess.CompletedProcess(
@@ -488,17 +554,20 @@ def execute_task(
             write_json_atomic(task_checkpoint, {
                 "task": task.id, "status": "handoff_saved", "branch": branch,
                 "fingerprint": fingerprint, "attempts": attempt,
+                "output_dir": str(output_dir),
             })
             output.unlink()
             commit_agent_changes(worktree, task)
             write_json_atomic(task_checkpoint, {
                 "task": task.id, "status": "complete", "branch": branch,
                 "fingerprint": fingerprint, "attempts": attempt,
+                "output_dir": str(output_dir),
             })
             result = {
                 "task": task.id, "status": "complete", "branch": branch,
                 "fingerprint": fingerprint, "attempts": attempt,
-                "handoff": str(persisted_handoff), "events_log": completed.stdout[-4000:],
+                "handoff": str(persisted_handoff), "output_dir": str(output_dir),
+                "events_log": completed.stdout[-4000:],
             }
             return result
         if attempt < max_attempts and retryable_agent_error(completed.stderr):
@@ -617,7 +686,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                            if task.id in inputs.get("stage_handoffs", {})
                            and inputs["stage_handoffs"][task.id]["status"] == "resumable" else {}),
                     },
-                    inputs["manifest"] or "", inputs["input_digest"], config,
+                    str((ROOT / inputs["manifest"]).resolve()) if inputs["manifest"] else "",
+                    inputs["input_digest"], config,
                 ): task for task in eligible
             }
             for future in concurrent.futures.as_completed(futures):
@@ -641,6 +711,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                         result["error"] = merge.stderr[-2000:]
                     else:
                         handoffs[result["task"]] = result["handoff"]
+                        if result.get("output_dir"):
+                            handoffs[result["task"]] += f"\nIsolated output directory: {result['output_dir']}"
                         if result["status"] == "complete" and result.get("fingerprint"):
                             completions_path = STATE_ROOT / "completions.json"
                             completions = json.loads(completions_path.read_text(encoding="utf-8")) if completions_path.exists() else {}

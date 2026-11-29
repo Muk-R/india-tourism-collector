@@ -1,6 +1,6 @@
 {
   "mode": "rapid-pilot",
-  "max_parallel": 5,
+  "max_parallel": 2,
   "max_repair_attempts": 2,
   "retry_backoff_seconds": [5, 30],
   "input_manifest": "data/pilot/manifest.json",
@@ -23,25 +23,25 @@
       "id": "attraction-enrichment",
       "name": "Attraction enrichment",
       "depends_on": ["data-extraction"],
-      "scope": "Enrich attractions with source-backed fields, provenance, licensing, and unresolved identity flags.",
+      "scope": "Enrich Hyderabad attractions first, then other cities, using only free authorized sources. Read the shared Session C SQLite database; write isolated task output files only.",
       "skills": ["gstack-review"],
-      "approval": "paid_provider"
+      "approval": null
     },
     {
       "id": "food-enrichment",
       "name": "Food enrichment",
       "depends_on": ["data-extraction"],
-      "scope": "Enrich food records with source-backed cuisine and visitor information; never infer ratings or dietary claims.",
+      "scope": "Enrich Hyderabad food records first, then other cities, using only free authorized sources. Read the shared Session C SQLite database; write isolated task output files only. Never infer ratings or dietary claims.",
       "skills": ["gstack-review"],
-      "approval": "paid_provider"
+      "approval": null
     },
     {
       "id": "accommodation-enrichment",
       "name": "Accommodation enrichment",
       "depends_on": ["data-extraction"],
-      "scope": "Enrich stays with source-backed location, official links, and provenance; leave unknown values empty.",
+      "scope": "Enrich Hyderabad stays first, then other cities, using only free authorized sources. Read the shared Session C SQLite database; write isolated task output files only. Leave unknown values empty.",
       "skills": ["gstack-review"],
-      "approval": "paid_provider"
+      "approval": null
     },
     {
       "id": "data-coordinate-verification",

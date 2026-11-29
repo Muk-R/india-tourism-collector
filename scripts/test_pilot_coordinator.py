@@ -16,7 +16,7 @@ class CoordinatorTests(unittest.TestCase):
         waves = coordinator.levels(self.tasks)
         by_id = [{task.id for task in wave} for wave in waves]
         self.assertIn({"attraction-enrichment", "food-enrichment", "accommodation-enrichment"}, by_id)
-        self.assertEqual(self.config["max_parallel"], 5)
+        self.assertEqual(self.config["max_parallel"], 2)
 
     def test_missing_data_blocks_extraction_and_all_dependents(self):
         inputs = {
@@ -34,7 +34,7 @@ class CoordinatorTests(unittest.TestCase):
         self.assertIn("wait for the source handoff", first["blocked"]["data-extraction"])
         self.assertFalse(any(wave["ready"] for wave in plan))
 
-    def test_completed_extraction_is_reused_and_paid_agents_stay_gated(self):
+    def test_completed_extraction_is_reused_and_free_enrichment_is_ready(self):
         inputs = {
             "manifest": "data/pilot/manifest.json",
             "manifest_extraction_complete": True,
@@ -46,10 +46,13 @@ class CoordinatorTests(unittest.TestCase):
         }
         plan = coordinator.schedule(self.config, self.tasks, inputs)
         self.assertEqual(plan[0]["reused"], ["data-extraction"])
-        enrichment = next(wave for wave in plan if "attraction-enrichment" in wave["blocked"])
-        self.assertIn("requires owner approval: paid_provider", enrichment["blocked"]["attraction-enrichment"])
+        enrichment = next(wave for wave in plan if "attraction-enrichment" in wave["ready"])
+        self.assertEqual(
+            {"attraction-enrichment", "food-enrichment", "accommodation-enrichment"},
+            set(enrichment["ready"]),
+        )
 
-    def test_paid_agent_tasks_only_open_with_explicit_approval(self):
+    def test_free_enrichment_opens_without_paid_provider_approval(self):
         inputs = {
             "manifest": "data/pilot/manifest.json",
             "manifest_extraction_complete": True,
@@ -57,7 +60,7 @@ class CoordinatorTests(unittest.TestCase):
             "pbf_files": [],
             "sqlite_files": [],
             "checkpoints": [],
-            "approved_actions": ["paid_provider"],
+            "approved_actions": [],
         }
         plan = coordinator.schedule(self.config, self.tasks, inputs)
         ready = {task for wave in plan for task in wave["ready"]}
@@ -120,11 +123,48 @@ class CoordinatorTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "configured data roots"):
                 coordinator.resolve_dataset_path(str(file), [], "dataset")
 
+    def test_windows_codex_resolution_prefers_cmd_over_powershell_shim(self):
+        with patch.object(coordinator.os, "name", "nt"):
+            with patch.object(coordinator.shutil, "which", side_effect=lambda name: {
+                "codex.cmd": r"C:\npm\codex.cmd",
+                "codex.exe": None,
+                "codex.bat": None,
+            }.get(name)):
+                self.assertEqual(coordinator.codex_executable(), r"C:\npm\codex.cmd")
+
     def test_codex_auth_probe_uses_cli_status_without_returning_credentials(self):
         with patch.object(coordinator, "codex_executable", return_value="/usr/bin/codex"):
             with patch.object(coordinator.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Logged in using ChatGPT", "")) as probe:
                 self.assertTrue(coordinator.codex_authenticated())
                 self.assertEqual(probe.call_args.args[0][-2:], ["login", "status"])
+
+    def test_agent_prompt_requires_free_sources_isolated_outputs_and_hyderabad_priority(self):
+        task = next(task for task in self.tasks if task.id == "attraction-enrichment")
+        prompt = coordinator.prompt_for(task, {}, "data/pilot/manifest.json", Path("isolated-output"))
+        self.assertIn("free, authorized sources only", prompt)
+        self.assertIn("Process Hyderabad first", prompt)
+        self.assertIn("shared source SQLite database as read-only", prompt)
+        self.assertIn("isolated-output", prompt)
+
+    def test_paid_provider_gate_remains_available_for_paid_tasks(self):
+        from dataclasses import replace
+        tasks = [replace(task, approval="paid_provider") if task.id == "attraction-enrichment" else task for task in self.tasks]
+        inputs = {
+            "manifest": "data/pilot/manifest.json",
+            "manifest_extraction_complete": True,
+            "manifest_extraction_state": "complete",
+            "stage_handoffs": {},
+            "pbf_files": [],
+            "sqlite_files": [],
+            "checkpoints": [],
+            "approved_actions": [],
+        }
+        plan = coordinator.schedule(self.config, tasks, inputs)
+        enrichment = next(wave for wave in plan if "attraction-enrichment" in wave["blocked"])
+        self.assertEqual(
+            enrichment["blocked"]["attraction-enrichment"],
+            "requires owner approval: paid_provider",
+        )
 
     def test_retry_policy_stops_on_authentication_and_cli_configuration_errors(self):
         self.assertFalse(coordinator.retryable_agent_error("HTTP 403: Domain forbidden"))
