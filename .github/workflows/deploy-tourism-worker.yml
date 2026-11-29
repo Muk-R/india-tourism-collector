@@ -34,6 +34,11 @@ on:
         description: 'Incident/change reference for the protected recovery deployment.'
         type: string
         required: true
+      diagnostic_preview:
+        description: 'Upload a non-promoted diagnostic Version URL and make one read-only GET; never change traffic.'
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: read
@@ -158,7 +163,7 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm exec wrangler deploy --dry-run --outdir .wrangler/deploy-check
       - name: Check the current public API before uploading a new version
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/dev/session-a-hyderabad') || (github.event_name == 'workflow_dispatch' && inputs.recovery_release != true)
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/dev/session-a-hyderabad') || (github.event_name == 'workflow_dispatch' && inputs.recovery_release != true && inputs.diagnostic_preview != true)
         env:
           API_ORIGIN: ${{ vars.TOURISM_API_ORIGIN }}
         run: |
@@ -188,8 +193,108 @@ jobs:
           console.log('Current public Worker API is healthy; deployment may proceed');
           NODE
 
+  diagnostic-preview:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/worker-db-diagnostic-capture' && inputs.diagnostic_preview == true && inputs.recovery_release != true
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: hyderabad-pilot
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: worker/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Record the exact active deployment before Version URL upload
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          pnpm exec wrangler deployments list --json --config wrangler.toml --name india-tourism-collector > "$RUNNER_TEMP/worker-deployments-before-preview.json"
+          node scripts/record-worker-baseline.mjs record "$RUNNER_TEMP/worker-deployments-before-preview.json" wrangler.toml
+      - name: Upload a non-promoted diagnostic Version URL
+        id: preview_upload
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          pnpm exec wrangler versions upload --keep-vars \
+            --var ADMIN_ACTOR_ID:localise-pilot-admin \
+            --var DB_DIAGNOSTICS:true \
+            --var DB_DIAGNOSTICS_RESPONSE:true \
+            --var SUPABASE_PROJECT_REF:vsfbwesxskkveaevujnj \
+            --preview-alias "localise-db-diag-$GITHUB_RUN_ID" \
+            --message "Non-promoted Supabase diagnostics $GITHUB_SHA" > "$RUNNER_TEMP/diagnostic-version-upload.txt"
+          echo 'Uploaded diagnostic version only; no deployment or traffic change was requested.'
+      - name: Make one read-only GET to the diagnostic Version URL
+        id: preview_request
+        if: steps.preview_upload.outcome == 'success'
+        env:
+          API_ORIGIN: ${{ vars.TOURISM_API_ORIGIN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          import { configuredWorkerName } from './scripts/record-worker-baseline.mjs';
+          const config = readFileSync('wrangler.toml', 'utf8');
+          const workerName = configuredWorkerName(config);
+          const base = new URL(process.env.API_ORIGIN || `https://${workerName}.promoacc123123.workers.dev`);
+          const labels = base.hostname.split('.');
+          if (base.protocol !== 'https:' || labels.length !== 4 || labels[0] !== workerName || labels[2] !== 'workers' || labels[3] !== 'dev') {
+            throw new Error('Configured API origin is not the expected HTTPS Worker endpoint; no preview request was sent');
+          }
+          const alias = `localise-db-diag-${process.env.GITHUB_RUN_ID}`;
+          const preview = new URL(`https://${alias}-${workerName}.${labels[1]}.workers.dev/public/cities`);
+          const response = await fetch(preview, { method: 'GET', cache: 'no-store', signal: AbortSignal.timeout(15000) });
+          let body;
+          try { body = await response.json(); } catch { throw new Error('Diagnostic Version URL returned non-JSON; body was not logged'); }
+          const safeStages = Array.isArray(body?.stages) ? body.stages.map((event) => {
+            const row = { request_id: event?.request_id, operation: event?.operation, stage: event?.stage };
+            for (const key of ['supabase_url_present','supabase_secret_key_present','valid','project_match','expected_project_ref_configured','format_valid']) if (typeof event?.[key] === 'boolean') row[key] = event[key];
+            if (['postgrest_http','fetch_or_configuration','invalid_upstream_json','database_request','sb_secret','legacy_jwt','other','missing'].includes(event?.kind)) row.kind = event.kind;
+            if (['success','http_error','timeout','dns','connection','tls','fetch_type_error','network_exception','unknown_exception','invalid_url','invalid_expected_project_ref','project_mismatch','required_binding_missing','invalid_json'].includes(event?.category)) row.category = event.category;
+            if (Number.isInteger(event?.status) && event.status >= 100 && event.status <= 599) row.status = event.status;
+            if (typeof event?.code === 'string' && /^[A-Z0-9]{4,16}$/.test(event.code)) row.code = event.code;
+            if (['GET','POST','PUT','PATCH','DELETE'].includes(event?.method)) row.method = event.method;
+            if (event?.upstream === 'supabase_rest') row.upstream = event.upstream;
+            return row;
+          }) : [];
+          const safeDiagnostic = {};
+          if (['postgrest_http','fetch_or_configuration','invalid_upstream_json','database_request'].includes(body?.diagnostic?.kind)) safeDiagnostic.kind = body.diagnostic.kind;
+          if (Number.isInteger(body?.diagnostic?.status) && body.diagnostic.status >= 100 && body.diagnostic.status <= 599) safeDiagnostic.status = body.diagnostic.status;
+          if (typeof body?.diagnostic?.code === 'string' && /^[A-Z0-9]{4,16}$/.test(body.diagnostic.code)) safeDiagnostic.code = body.diagnostic.code;
+          const rayId = response.headers.get('cf-ray') || '';
+          console.log(JSON.stringify({ request: 'GET /public/cities (non-promoted Version URL)', status: response.status, ray_id: /^[a-f0-9]{16}-[A-Z]{3}$/i.test(rayId) ? rayId : null, diagnostic: safeDiagnostic, stages: safeStages }));
+          if (response.status !== 502 || !body?.diagnostic || !safeStages.some(({ stage }) => stage === 'fetch_exception' || stage === 'upstream_response' || stage === 'configuration_failure')) {
+            throw new Error('Diagnostic Version URL did not return correlated, stage-level failure evidence; response body was not logged');
+          }
+          NODE
+      - name: Verify active traffic stayed on the captured baseline version
+        if: always() && steps.preview_upload.outcome == 'success'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          EXPECTED_VERSION_ID: ${{ env.ROLLBACK_VERSION_ID }}
+        run: |
+          pnpm exec wrangler deployments list --json --config wrangler.toml --name india-tourism-collector > "$RUNNER_TEMP/worker-deployments-after-preview.json"
+          node scripts/record-worker-baseline.mjs verify "$RUNNER_TEMP/worker-deployments-after-preview.json" wrangler.toml "$EXPECTED_VERSION_ID"
+
   deploy:
-    if: github.ref == 'refs/heads/dev/session-a-hyderabad' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.recovery_release == true || needs.verify.result == 'success')))
+    if: >-
+      inputs.diagnostic_preview != true && ((github.ref == 'refs/heads/dev/session-a-hyderabad' &&
+        (github.event_name == 'push' ||
+          (github.event_name == 'workflow_dispatch' &&
+            ((inputs.recovery_release == true && !startsWith(inputs.recovery_reason, 'diagnostic-only:')) ||
+              (inputs.recovery_release != true && needs.verify.result == 'success'))))) ||
+      (github.ref == 'refs/heads/fix/worker-db-diagnostic-capture' &&
+        github.event_name == 'workflow_dispatch' && inputs.recovery_release == true &&
+        startsWith(inputs.recovery_reason, 'diagnostic-only:') && needs.verify.result == 'success'))
     needs: verify
     runs-on: ubuntu-latest
     environment: hyderabad-pilot
@@ -199,6 +304,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Confirm separately authorized recovery request
+        id: recovery
         if: github.event_name == 'workflow_dispatch' && inputs.recovery_release == true
         env:
           RECOVERY_REASON: ${{ inputs.recovery_reason }}
@@ -206,6 +312,11 @@ jobs:
           if [[ -z "${RECOVERY_REASON//[[:space:]]/}" ]]; then
             echo 'Recovery dispatch requires a non-empty incident/change reference.' >&2
             exit 1
+          fi
+          if [[ "$RECOVERY_REASON" == diagnostic-only:* ]]; then
+            echo 'diagnostic_only=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'diagnostic_only=false' >> "$GITHUB_OUTPUT"
           fi
           echo 'Recovery mode selected; existing hyderabad-pilot environment approval remains required.'
       - uses: pnpm/action-setup@v4
@@ -217,13 +328,118 @@ jobs:
           cache: pnpm
           cache-dependency-path: worker/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
-      - name: Deploy to the existing tourism pilot Worker
-        run: pnpm exec wrangler deploy --keep-vars --var ADMIN_ACTOR_ID:localise-pilot-admin --message "GitHub Actions $GITHUB_SHA"
+      - name: Record the exact active deployment before diagnostic rollout
+        id: diagnostic_baseline
+        if: steps.recovery.outputs.diagnostic_only == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          # Let the pinned Wrangler CLI resolve the account using the same existing
+          # authentication and config path used by Worker deployments. Keep its
+          # deployment JSON in the runner temp directory; never print it to logs.
+          pnpm exec wrangler deployments list --json --config wrangler.toml --name india-tourism-collector > "$RUNNER_TEMP/worker-deployments.json"
+          node scripts/record-worker-baseline.mjs record "$RUNNER_TEMP/worker-deployments.json" wrangler.toml
+      - name: Start diagnostic log capture before deployment
+        id: diagnostic_tail
+        if: steps.recovery.outputs.diagnostic_only == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          log_file="$RUNNER_TEMP/localise-worker-tail.jsonl"
+          pnpm exec wrangler tail --format json > "$log_file" 2>&1 &
+          tail_pid=$!
+          echo "TAIL_PID=$tail_pid" >> "$GITHUB_ENV"
+          echo "DIAGNOSTIC_LOG_FILE=$log_file" >> "$GITHUB_ENV"
+          for attempt in {1..30}; do
+            if ! kill -0 "$tail_pid" 2>/dev/null; then
+              echo 'Wrangler tail exited before the WebSocket connected; refusing diagnostic deployment.' >&2
+              exit 1
+            fi
+            if grep -Fq 'Connected to india-tourism-collector, waiting for logs...' "$log_file"; then
+              echo 'Wrangler tail WebSocket is connected before diagnostic deployment.'
+              exit 0
+            fi
+            sleep 1
+          done
+          echo 'Timed out waiting for Wrangler tail WebSocket connection; refusing diagnostic deployment.' >&2
+          exit 1
+      - name: Deploy to the existing tourism pilot Worker
+        id: deploy
+        if: steps.recovery.outputs.diagnostic_only != 'true' || (steps.diagnostic_baseline.outcome == 'success' && steps.diagnostic_tail.outcome == 'success')
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          DIAGNOSTIC_ONLY: ${{ steps.recovery.outputs.diagnostic_only }}
+        run: |
+          if [[ "$DIAGNOSTIC_ONLY" == "true" ]]; then
+            pnpm exec wrangler deploy --keep-vars \
+              --var ADMIN_ACTOR_ID:localise-pilot-admin \
+              --var DB_DIAGNOSTICS:true \
+              --var SUPABASE_PROJECT_REF:vsfbwesxskkveaevujnj \
+              --message "Temporary database diagnostics $GITHUB_SHA"
+          else
+            pnpm exec wrangler deploy --keep-vars --var ADMIN_ACTOR_ID:localise-pilot-admin --message "GitHub Actions $GITHUB_SHA"
+          fi
+      - name: Request public cities once and record response shape only
+        id: diagnostic_request
+        if: steps.recovery.outputs.diagnostic_only == 'true' && steps.deploy.outcome == 'success'
+        env:
+          API_ORIGIN: ${{ vars.TOURISM_API_ORIGIN }}
+        run: |
+          node --input-type=module <<'NODE'
+          const base = process.env.API_ORIGIN || 'https://india-tourism-collector.promoacc123123.workers.dev';
+          const response = await fetch(new URL('/public/cities', base), {
+            method: 'GET', cache: 'no-store', signal: AbortSignal.timeout(15000),
+          });
+          let body;
+          try { body = await response.json(); } catch { body = undefined; }
+          const shape = Array.isArray(body) ? 'array' : body && typeof body === 'object' ? 'object' : typeof body;
+          const rayId = response.headers.get('cf-ray') || '';
+          if (!/^[a-f0-9]{16}-[A-Z]{3}$/i.test(rayId)) throw new Error('Cloudflare request ID was unavailable; cannot correlate diagnostic logs');
+          const fs = await import('node:fs');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `ray_id=${rayId}\n`);
+          console.log(JSON.stringify({ request: 'GET /public/cities', status: response.status, shape, ray_id: rayId }));
+          NODE
+      - name: Wait for the matching terminal database diagnostic event
+        id: wait_diagnostic_event
+        if: always() && steps.recovery.outputs.diagnostic_only == 'true' && steps.diagnostic_request.outcome == 'success'
+        env:
+          RAY_ID: ${{ steps.diagnostic_request.outputs.ray_id }}
+        run: |
+          node scripts/capture-worker-diagnostics.mjs wait "$DIAGNOSTIC_LOG_FILE" "$RAY_ID" 45
+      - name: Stop tail and print only sanitized database diagnostic fields
+        if: always() && steps.recovery.outputs.diagnostic_only == 'true'
+        env:
+          RAY_ID: ${{ steps.diagnostic_request.outputs.ray_id }}
+        run: |
+          if [[ -n "${TAIL_PID:-}" ]]; then kill "$TAIL_PID" 2>/dev/null || true; fi
+          if [[ -n "${TAIL_PID:-}" ]]; then wait "$TAIL_PID" 2>/dev/null || true; fi
+          if [[ -z "${DIAGNOSTIC_LOG_FILE:-}" || ! -f "$DIAGNOSTIC_LOG_FILE" ]]; then
+            echo 'No diagnostic tail log was created; diagnostic capture did not start.'
+            exit 0
+          fi
+          if [[ -z "${RAY_ID:-}" ]]; then
+            echo 'No request correlation ID was recorded; sanitized diagnostic output is unavailable.'
+            exit 0
+          fi
+          node scripts/capture-worker-diagnostics.mjs print "$DIAGNOSTIC_LOG_FILE" "$RAY_ID"
+      - name: Roll back temporary diagnostic deployment
+        id: diagnostic_rollback
+        if: always() && steps.recovery.outputs.diagnostic_only == 'true' && steps.deploy.outcome != 'skipped' && steps.diagnostic_baseline.outputs.rollback_version_id != ''
+        run: pnpm exec wrangler rollback "$ROLLBACK_VERSION_ID" --message "Restore exact pre-diagnostic Worker version"
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      - name: Verify exact diagnostic rollback restoration
+        if: always() && steps.recovery.outputs.diagnostic_only == 'true' && steps.diagnostic_rollback.outcome == 'success'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          EXPECTED_VERSION_ID: ${{ env.ROLLBACK_VERSION_ID }}
+        run: |
+          pnpm exec wrangler deployments list --json --config wrangler.toml --name india-tourism-collector > "$RUNNER_TEMP/worker-deployments-after-rollback.json"
+          node scripts/record-worker-baseline.mjs verify "$RUNNER_TEMP/worker-deployments-after-rollback.json" wrangler.toml "$EXPECTED_VERSION_ID"
       - name: Verify live Worker API
         id: health
+        if: steps.recovery.outputs.diagnostic_only != 'true'
         env:
           API_ORIGIN: ${{ vars.TOURISM_API_ORIGIN }}
         run: |
@@ -266,8 +482,8 @@ jobs:
           console.log(`Worker health passed; cities=${cities.length}; Hyderabad public rows=${places.length}; categories=${categories.size}`);
           NODE
       - name: Roll back failed deployment
-        if: failure() && steps.health.outcome == 'failure'
+        if: failure() && steps.recovery.outputs.diagnostic_only != 'true' && steps.health.outcome == 'failure'
         run: pnpm exec wrangler rollback --message "Automatic rollback after failed pilot health check"
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+
