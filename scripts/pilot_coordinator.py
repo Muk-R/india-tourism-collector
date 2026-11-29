@@ -436,6 +436,9 @@ def commit_agent_changes(worktree: Path, task: Task) -> bool:
         text=True, capture_output=True, check=True,
     ).stdout
     names.update(path for path in untracked.split("\0") if path)
+    # Agent result artifacts stay in their isolated task worktree for the
+    # serialized integration stage; they are never source commits.
+    names = {name for name in names if not name.startswith(".pilot-agent-output/")}
     if not names:
         return False
     protected = []
@@ -443,7 +446,6 @@ def commit_agent_changes(worktree: Path, task: Task) -> bool:
         path = Path(name)
         if (
             name.startswith(".pilot/")
-            or name.startswith(".pilot-agent-output/")
             or name.startswith("data/")
             or "checkpoint" in path.name.lower()
             or path.suffix.lower() in {".pbf", ".sqlite", ".sqlite3", ".db"}

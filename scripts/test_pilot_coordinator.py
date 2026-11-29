@@ -209,6 +209,30 @@ class CoordinatorTests(unittest.TestCase):
                 ["git", "-C", str(worktree), "log", "-1", "--pretty=%s"], text=True
             ).strip(), "base")
 
+    def test_agent_output_stays_uncommitted_for_serialized_integration(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            worktree = Path(temporary)
+            subprocess.run(["git", "init", "-q", str(worktree)], check=True)
+            subprocess.run(["git", "-C", str(worktree), "config", "user.name", "Pilot Test"], check=True)
+            subprocess.run(["git", "-C", str(worktree), "config", "user.email", "pilot@example.test"], check=True)
+            (worktree / "README.md").write_text("base\n")
+            subprocess.run(["git", "-C", str(worktree), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(worktree), "commit", "-qm", "base"], check=True)
+            output = worktree / ".pilot-agent-output" / "result.jsonl"
+            output.parent.mkdir()
+            output.write_text('{"place_id":"osm:node/1"}\n')
+            (worktree / "README.md").write_text("source change\n")
+            task = next(task for task in self.tasks if task.id == "data-extraction")
+
+            committed = coordinator.commit_agent_changes(worktree, task)
+
+            self.assertTrue(committed)
+            self.assertTrue(output.is_file())
+            committed_paths = subprocess.check_output(
+                ["git", "-C", str(worktree), "show", "--pretty=", "--name-only", "HEAD"], text=True
+            ).splitlines()
+            self.assertEqual(committed_paths, ["README.md"])
+
 
 if __name__ == "__main__":
     unittest.main()
