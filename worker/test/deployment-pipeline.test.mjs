@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { configuredWorkerName, selectActiveRollbackTarget, verifyRollbackTarget } from '../scripts/record-worker-baseline.mjs';
+import { parseWranglerDiagnosticEvents } from '../scripts/capture-worker-diagnostics.mjs';
 
 const root = new URL('../../', import.meta.url);
 
@@ -20,6 +21,10 @@ test('hosted Worker release workflow migrates isolated PostgreSQL/PostGIS before
   assert.match(workflow, /Confirm separately authorized recovery request/);
   assert.match(workflow, /environment: hyderabad-pilot/);
   assert.match(workflow, /wrangler deployments list --json --config wrangler\.toml --name india-tourism-collector/);
+  assert.match(workflow, /wrangler tail --format json --search tourism_db_stage/);
+  assert.match(workflow, /node scripts\/capture-worker-diagnostics\.mjs wait/);
+  assert.match(workflow, /node scripts\/capture-worker-diagnostics\.mjs print/);
+  assert.doesNotMatch(workflow, /wrangler tail --format pretty/);
   assert.match(workflow, /node scripts\/record-worker-baseline\.mjs/);
   assert.doesNotMatch(workflow, /CLOUDFLARE_ACCOUNT_ID:/);
   assert.doesNotMatch(workflow, /api\.cloudflare\.com\/client\/v4\/accounts\/\$\{accountId\}\/workers\/scripts/);
@@ -46,6 +51,53 @@ test('hosted Worker release workflow migrates isolated PostgreSQL/PostGIS before
   assert.ok(workflow.indexOf('20261129_tourism_taxonomy.sql') > workflow.indexOf('20261126180000_heritage_fee_encoding.sql'));
   assert.match(fixtures, /Synthetic migration fixtures for an isolated CI database only/);
   assert.match(workflow, /if \[\[ "\$migration" == 'supabase\/migrations\/20261126164621_heritage_card_content_20261126\.sql' \]\]; then[\s\S]*?psql -v ON_ERROR_STOP=1 -f supabase\/tests\/heritage_content_fixtures\.sql/);
+});
+
+test('diagnostic capture parses Wrangler JSON log envelopes and emits only allowlisted fields', () => {
+  const requestId = 'a61f78ef0d388fda-IAD';
+  const envelope = {
+    logs: [{
+      level: 'log',
+      message: ['tourism_db_stage', JSON.stringify({
+        request_id: requestId,
+        operation: 'public_cities',
+        stage: 'upstream_response',
+        status: 400,
+        category: 'http_error',
+        code: 'PGRST204',
+        secret: 'must-not-escape',
+        response_body: 'private schema details',
+        supabase_url: 'https://private.example.invalid',
+      })],
+    }],
+    event: { request: { url: 'https://worker.invalid/private?token=must-not-escape' } },
+  };
+  const rows = parseWranglerDiagnosticEvents(`${JSON.stringify(envelope)}\n`, requestId);
+  assert.deepEqual(rows, [{
+    request_id: requestId,
+    operation: 'public_cities',
+    stage: 'upstream_response',
+    category: 'http_error',
+    status: 400,
+    code: 'PGRST204',
+  }]);
+  assert.doesNotMatch(JSON.stringify(rows), /must-not-escape|private schema details|private\.example/);
+});
+
+test('diagnostic capture rejects malformed, unrelated and wrong-request tail events', () => {
+  const requestId = 'a61f78ef0d388fda-IAD';
+  const unrelated = { logs: [{ message: ['tourism_db_stage', JSON.stringify({ request_id: 'ffffffffffffffff-IAD', stage: 'request_failure' })] }] };
+  const malformed = { logs: [{ message: ['tourism_db_stage', '{not json'] }] };
+  const pretty = '[info] tourism_db_stage {"request_id":"a61f78ef0d388fda-IAD","stage":"request_failure"}';
+  const expected = { logs: [{ message: ['tourism_db_stage', JSON.stringify({
+    request_id: requestId, operation: 'public_cities', stage: 'request_failure', kind: 'postgrest_http', status: 400, code: 'PGRST204',
+  })] }] };
+  const text = [JSON.stringify(unrelated), JSON.stringify(malformed), pretty, JSON.stringify(expected)].join('\n');
+  const rows = parseWranglerDiagnosticEvents(text, requestId);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].request_id, requestId);
+  assert.equal(rows[0].stage, 'request_failure');
+  assert.equal(rows[0].kind, 'postgrest_http');
 });
 
 test('diagnostic baseline uses the configured Worker identity without requiring an account ID variable', () => {
