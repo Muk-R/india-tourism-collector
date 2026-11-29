@@ -1,0 +1,156 @@
+name: Rapid pilot CI
+
+on:
+  pull_request:
+    branches: [main, dev/session-a-hyderabad]
+  push:
+    branches: [main, dev/session-a-hyderabad, 'pilot/**', 'staging/**']
+  workflow_dispatch:
+    inputs:
+      import_staging_cities:
+        description: 'Import the curated Hyderabad city row into the staging Supabase project.'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  gstack-bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Install pinned gstack skills into a fresh Codex home
+        env:
+          HOME: ${{ runner.temp }}/gstack-home
+          CODEX_HOME: ${{ runner.temp }}/gstack-codex
+        run: |
+          mkdir -p "$HOME"
+          .codex/setup.sh
+
+  coordinator:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate the task graph and safety gates
+        run: python scripts/pilot_coordinator.py plan
+      - name: Run coordinator regressions
+        run: python -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Record an actual repository dry run
+        run: python scripts/pilot_coordinator.py dry-run --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+  worker-typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: worker/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: worker
+      - run: pnpm run typecheck
+        working-directory: worker
+
+  browser-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: worker/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: worker
+      - run: pnpm exec playwright install --with-deps chromium
+        working-directory: worker
+      - name: Start local Worker and verify its health route in Chromium
+        working-directory: worker
+        run: |
+          pnpm exec wrangler dev --local --ip 127.0.0.1 --port 8787 > /tmp/localise-worker.log 2>&1 &
+          worker_pid=$!
+          trap 'kill "$worker_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --silent --fail http://127.0.0.1:8787/health >/dev/null; then break; fi
+            sleep 2
+          done
+          curl --fail http://127.0.0.1:8787/health
+          pnpm run test:browser
+
+  staging-city-import:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.import_staging_cities) ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/staging/'))
+    runs-on: ubuntu-latest
+    environment: staging
+    needs: [gstack-bootstrap, coordinator, worker-typecheck, browser-smoke]
+    concurrency:
+      group: staging-city-import
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify staging project binding
+        env:
+          STAGING_SUPABASE_URL: ${{ secrets.STAGING_SUPABASE_URL }}
+          STAGING_SUPABASE_PROJECT_REF: ${{ vars.STAGING_SUPABASE_PROJECT_REF }}
+        run: |
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
+          ref = os.environ['STAGING_SUPABASE_PROJECT_REF']
+          host = urlparse(os.environ['STAGING_SUPABASE_URL']).hostname
+          if not ref or host != f'{ref}.supabase.co':
+              raise SystemExit('staging URL/ref mismatch; refusing database write')
+          print(f'Confirmed staging project {ref}')
+          PY
+      - name: Idempotently import the curated city manifest
+        env:
+          SUPABASE_URL: ${{ secrets.STAGING_SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.STAGING_SUPABASE_SECRET_KEY }}
+        run: python scripts/seed_cities.py --csv data/cities-template.csv --limit 1
+      - name: Smoke check the staging city row
+        env:
+          STAGING_SUPABASE_URL: ${{ secrets.STAGING_SUPABASE_URL }}
+          STAGING_SUPABASE_SECRET_KEY: ${{ secrets.STAGING_SUPABASE_SECRET_KEY }}
+          STAGING_SUPABASE_PROJECT_REF: ${{ vars.STAGING_SUPABASE_PROJECT_REF }}
+        run: python scripts/staging_smoke.py
+
+# Merging remains opt-in: the repository owner applies `pilot:merge` only after
+# reviewing the diff. This job asks GitHub for auto-merge after this workflow's
+# validation succeeds; the repository's allow_auto_merge setting must be on.
+  eligible-auto-merge:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login == 'Muk-R' &&
+      contains(github.event.pull_request.labels.*.name, 'pilot:merge')
+    needs: [gstack-bootstrap, coordinator, worker-typecheck, browser-smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Enable merge after required checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto --squash "$PR_URL"

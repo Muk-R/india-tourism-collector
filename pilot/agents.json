@@ -1,0 +1,95 @@
+{
+  "mode": "rapid-pilot",
+  "max_parallel": 5,
+  "max_repair_attempts": 2,
+  "retry_backoff_seconds": [5, 30],
+  "input_manifest": "data/pilot/manifest.json",
+  "protected_actions": [
+    "production_database_write",
+    "destructive_operation",
+    "paid_provider",
+    "final_production_deployment"
+  ],
+  "agents": [
+    {
+      "id": "data-extraction",
+      "name": "Data extraction",
+      "depends_on": [],
+      "scope": "Resume from the supplied PBF/SQLite manifest and checkpoints. Never repeat a completed extraction; preserve immutable sources and hash every handoff.",
+      "skills": ["gstack-health"],
+      "approval": null
+    },
+    {
+      "id": "attraction-enrichment",
+      "name": "Attraction enrichment",
+      "depends_on": ["data-extraction"],
+      "scope": "Enrich attractions with source-backed fields, provenance, licensing, and unresolved identity flags.",
+      "skills": ["gstack-review"],
+      "approval": "paid_provider"
+    },
+    {
+      "id": "food-enrichment",
+      "name": "Food enrichment",
+      "depends_on": ["data-extraction"],
+      "scope": "Enrich food records with source-backed cuisine and visitor information; never infer ratings or dietary claims.",
+      "skills": ["gstack-review"],
+      "approval": "paid_provider"
+    },
+    {
+      "id": "accommodation-enrichment",
+      "name": "Accommodation enrichment",
+      "depends_on": ["data-extraction"],
+      "scope": "Enrich stays with source-backed location, official links, and provenance; leave unknown values empty.",
+      "skills": ["gstack-review"],
+      "approval": "paid_provider"
+    },
+    {
+      "id": "data-coordinate-verification",
+      "name": "Data and coordinate verification",
+      "depends_on": ["attraction-enrichment", "food-enrichment", "accommodation-enrichment"],
+      "scope": "Check identity, duplicate keys, coordinate validity, city-radius bounds, attribution, and unresolved conflicts.",
+      "skills": ["gstack-health", "gstack-review"],
+      "approval": null
+    },
+    {
+      "id": "supabase-integration",
+      "name": "Supabase integration",
+      "depends_on": ["data-coordinate-verification"],
+      "scope": "Prepare idempotent staging-only imports and isolated database regression checks. Never write production.",
+      "skills": ["gstack-review"],
+      "approval": null
+    },
+    {
+      "id": "website-api-development",
+      "name": "Website and API development",
+      "depends_on": ["supabase-integration"],
+      "scope": "Extend the existing Localise website/API integration. Do not create a second dashboard or a new framework.",
+      "skills": ["gstack-autoplan", "gstack-review"],
+      "approval": null
+    },
+    {
+      "id": "automated-testing-review",
+      "name": "Automated testing and code review",
+      "depends_on": ["website-api-development"],
+      "scope": "Run repository tests, gstack health/QA/review, and preserve CodeRabbit review findings. Report evidence, not assumptions.",
+      "skills": ["gstack-health", "gstack-qa", "gstack-review"],
+      "approval": null
+    },
+    {
+      "id": "bug-fixing",
+      "name": "Bug fixing",
+      "depends_on": ["automated-testing-review"],
+      "scope": "Fix only reproduced findings on this task branch. Retry at most twice and preserve failed evidence.",
+      "skills": ["gstack-review", "gstack-qa"],
+      "approval": null
+    },
+    {
+      "id": "deployment-rollback",
+      "name": "Deployment and rollback",
+      "depends_on": ["bug-fixing"],
+      "scope": "Prepare test-site deployment, smoke checks, rollback evidence, and a production runbook. Do not deploy production.",
+      "skills": ["gstack-qa", "gstack-review"],
+      "approval": null
+    }
+  ]
+}
