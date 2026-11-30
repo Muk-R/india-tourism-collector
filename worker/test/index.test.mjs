@@ -104,7 +104,7 @@ test("admin collection rejects a fractional radius before accessing the database
       method: "POST",
       headers: { Authorization: "Bearer local-test-token" },
     }),
-    { ADMIN_TOKEN: "local-test-token" },
+      { ADMIN_TOKEN: "local-test-token", SUPABASE_SECRET_KEY: "mock-secret-key" },
   );
   assert.equal(response.status, 400);
 });
@@ -187,8 +187,9 @@ function collectionHarness(options = {}) {
   };
   const env = {
     SUPABASE_URL: "https://supabase.test",
-    SUPABASE_SECRET_KEY: "mock-secret-key",
-    ADMIN_TOKEN: "mock-admin-token",
+    SUPABASE_SECRET_KEY: options.publicOnly ? "" : "mock-secret-key",
+    SUPABASE_PUBLISHABLE_KEY: options.publicOnly ? "sb_publishable_mock" : "",
+    ADMIN_TOKEN: options.publicOnly ? "" : "mock-admin-token",
     DEFAULT_RADIUS_KM: "40",
     OVERPASS_URL: "https://overpass.test/api/interpreter",
     WIKIDATA_SPARQL_URL: "https://wikidata.test/sparql",
@@ -200,13 +201,19 @@ function collectionHarness(options = {}) {
     if (url.hostname === "supabase.test") {
       const path = url.pathname.replace("/rest/v1/", "");
       const body = init.body ? JSON.parse(String(init.body)) : null;
-      calls.push({ kind: "db", path, method: init.method || "GET", body, query: url.searchParams });
+      calls.push({ kind: "db", path, method: init.method || "GET", body, headers: new Headers(init.headers), query: url.searchParams });
 
       if (path === "tourism_cities" && url.searchParams.get("select")?.includes("active_collection_cycle_id")) {
         return responseJson([city]);
       }
+      if (path === "tourism_cities" && url.searchParams.get("select") === "id,radius_km") {
+        return responseJson([{ id: TEST_CITY_ID, radius_km: 40 }]);
+      }
       if (path === "tourism_cities" && url.searchParams.get("select") === "collection_status") {
         return responseJson([{ collection_status: options.cityStatus || "completed" }]);
+      }
+      if (path === "tourism_city_places" && url.searchParams.has("place_id")) {
+        return responseJson(options.itineraryRows || []);
       }
       if (path === "tourism_ingestion_runs" && init.method === "POST") return responseJson([{ id: "88888888-8888-4888-8888-888888888888" }]);
       if (path === "tourism_collection_cycles") return responseJson([{ status: options.cycleStatus || "ready_to_finalize" }]);
@@ -480,6 +487,182 @@ test("public places and admin review exclude retired city-place links", async ()
     const links = harness.calls.filter((call) => call.path === "tourism_city_places");
     assert.equal(links.length, 2);
     assert.ok(links.every((call) => call.query.get("is_current") === "eq.true"));
+    assert.equal(links[0].query.get("offset"), "0");
+    assert.match(links[0].query.get("order"), /relevance_score\.desc,place_id\.asc/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("public places expose bounded offset pages for complete city catalogs", async () => {
+  const harness = collectionHarness();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = harness.mockFetch;
+  try {
+    const response = await worker.fetch(new Request(
+      `https://collector.test/public/places?city_id=${TEST_CITY_ID}&limit=80&offset=400`,
+    ), harness.env);
+    assert.equal(response.status, 200);
+    const page = harness.calls.find((call) => call.path === "tourism_city_places");
+    assert.equal(page.query.get("limit"), "80");
+    assert.equal(page.query.get("offset"), "400");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("public places reject invalid offsets before making an upstream request", async () => {
+  const harness = collectionHarness();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = harness.mockFetch;
+  try {
+    const response = await worker.fetch(new Request(
+      `https://collector.test/public/places?city_id=${TEST_CITY_ID}&offset=-1`,
+    ), harness.env);
+    assert.equal(response.status, 400);
+    assert.deepEqual(harness.calls, []);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("public itinerary planning uses only approved active city places and retains unknown facts", async () => {
+  const placeId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const harness = collectionHarness({
+    itineraryRows: [{
+      distance_km: 4,
+      relevance_score: 82,
+      place: {
+        id: placeId,
+        canonical_name: "Approved Heritage Site",
+        latitude: 17.4,
+        longitude: 78.5,
+        importance_score: 90,
+        sources: [],
+      },
+    }],
+  });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = harness.mockFetch;
+  try {
+    const response = await worker.fetch(new Request("https://collector.test/public/itineraries/plan", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        city_id: TEST_CITY_ID,
+        start_date: "2026-12-01",
+        days: 1,
+        duration_hours: 4,
+        utc_offset: "+05:30",
+        selected_place_ids: [placeId],
+      }),
+    }), harness.env);
+    const plan = await response.json();
+    assert.equal(response.status, 200);
+    assert.match(plan.itinerary_id, /^[0-9a-f-]{36}$/i);
+    assert.equal(plan.route_eligibility.ready, false);
+    assert.equal(plan.route_eligibility.selected_place_count, 1);
+    assert.equal(plan.route_eligibility.verified_duration_count, 0);
+    assert.equal(plan.route_eligibility.road_legs_verified_count, 0);
+    assert.ok(plan.unscheduled.some((stop) => stop.place_id === placeId && /duration is unknown/i.test(stop.reason)));
+    const query = harness.calls.find((call) => call.path === "tourism_city_places");
+    assert.equal(query.method, "GET");
+    assert.equal(query.query.get("is_current"), "eq.true");
+    assert.equal(query.query.get("place.review_status"), "eq.approved");
+    assert.equal(query.query.get("place.is_active"), "eq.true");
+    assert.ok(harness.calls.every((call) => !["POST", "PATCH", "DELETE"].includes(call.method)));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("public itinerary planning rejects malformed input before querying Supabase", async () => {
+  const harness = collectionHarness();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = harness.mockFetch;
+  try {
+    const response = await worker.fetch(new Request("https://collector.test/public/itineraries/plan", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ city_id: "invalid" }),
+    }), harness.env);
+    assert.equal(response.status, 400);
+    assert.deepEqual(harness.calls, []);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("public endpoints can use a staging publishable key for RLS-filtered reads only", async () => {
+  const harness = collectionHarness({ publicOnly: true });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = harness.mockFetch;
+  try {
+    const response = await worker.fetch(new Request("https://collector.test/public/cities"), harness.env);
+    assert.equal(response.status, 200);
+    const query = harness.calls.find((call) => call.path === "tourism_cities");
+    assert.equal(query.headers.get("apikey"), "sb_publishable_mock");
+    assert.equal(query.headers.get("authorization"), null);
+    const admin = await worker.fetch(new Request("https://collector.test/admin/stats", {
+      headers: { authorization: "Bearer attempt" },
+    }), { ...harness.env, ADMIN_TOKEN: "attempt" });
+    assert.equal(admin.status, 401);
+    assert.ok(!harness.calls.some((call) => call.path === "tourism_collection_cycle_items"));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("city trips keep escape-distance places out and classify a nearby escape separately", async () => {
+  const escapeId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const harness = collectionHarness({ itineraryRows: [{
+    distance_km: 55,
+    relevance_score: 80,
+    place: { id: escapeId, canonical_name: "Nearby Escape", latitude: 17.8, longitude: 78.5, sources: [] },
+  }] });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = harness.mockFetch;
+  try {
+    const request = (tripScope) => worker.fetch(new Request("https://collector.test/public/itineraries/plan", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ city_id: TEST_CITY_ID, start_date: "2026-12-01", days: 1, utc_offset: "+05:30", selected_place_ids: [escapeId], trip_scope: tripScope, travel_mode: "walking" }),
+    }), harness.env);
+    const core = await request("city");
+    const corePlan = await core.json();
+    assert.equal(corePlan.route_eligibility.ready, false);
+    assert.match(corePlan.route_eligibility.blockers[0], /trip scope/i);
+    const escape = await request("nearby_escapes");
+    const escapePlan = await escape.json();
+    assert.equal(escapePlan.trip_scope, "nearby_escapes");
+    assert.equal(escapePlan.route_eligibility.selected_place_count, 1);
+    assert.equal(escapePlan.route_eligibility.travel_mode_requested, "walking");
+    assert.equal(escapePlan.route_eligibility.travel_estimates_available, false);
+    assert.ok(escapePlan.route_eligibility.blockers.some((blocker) => /walking travel-time/i.test(blocker)));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("planner rejects impossible calendar dates and unapproved hotel IDs as client errors", async () => {
+  const placeId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const harness = collectionHarness({ itineraryRows: [{
+    distance_km: 4,
+    relevance_score: 82,
+    place: { id: placeId, canonical_name: "Approved Place", latitude: 17.4, longitude: 78.5, sources: [] },
+  }] });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = harness.mockFetch;
+  try {
+    const base = { city_id: TEST_CITY_ID, days: 1, utc_offset: "+05:30", selected_place_ids: [placeId] };
+    const impossibleDate = await worker.fetch(new Request("https://collector.test/public/itineraries/plan", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...base, start_date: "2026-02-30" }),
+    }), harness.env);
+    assert.equal(impossibleDate.status, 400);
+    const badHotel = await worker.fetch(new Request("https://collector.test/public/itineraries/plan", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...base, start_date: "2026-12-01", hotel_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" }),
+    }), harness.env);
+    assert.equal(badHotel.status, 404);
   } finally {
     globalThis.fetch = originalFetch;
   }

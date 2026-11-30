@@ -15,6 +15,35 @@ hours can be planned tentatively and are marked `unknown_hours`. Timestamps
 include the caller's explicit numeric UTC offset. The schedule policy defaults
 are configurable planning preferences, not sourced venue or restaurant data.
 
+Within each open schedule slot, the engine filters out visits that cannot fit
+their opening window or whose known direct return to the hotel would exceed the
+day end. It then orders remaining candidates by supplied importance descending,
+known road time from the current location ascending, and place ID. Missing
+importance is neutral (score zero). `distanceFromHotelKm` is validated as input
+but does not lower a place's priority. Unknown return travel remains tentative
+and is reported as an unknown travel constraint.
+
+`itinerary/src/public-places-adapter.ts` adapts the existing `/public/places`
+`CityPlace` shape without adding API concerns to the engine. It maps place ID,
+canonical name, and sourced `importance_score`; unsupported visit durations and
+opening windows stay `null` and `{}`. It does not infer a hotel distance from
+the DTO's city-relative `distance_km`. The returned `sourceContext.cityPlaces`
+retains original coordinates, city distance, relevance/quality scores,
+descriptions, and source attribution. The adapter copies supplied directed
+travel estimates and fills every absent directed edge with `null`.
+
+For OSM `payload.tags.opening_hours`, the adapter accepts only weekday tokens
+(`Mo` through `Su`), comma-separated weekday selectors and ranges, semicolon
+rules, same-day `HH:MM-HH:MM` periods, comma-separated intervals, and explicit
+`off` or `closed` values. Unmentioned weekdays remain unknown. Multiple open
+rules may target disjoint weekdays; overlapping weekday rules are treated as
+ambiguous. An explicit closed rule sets only its named weekdays closed. Public
+holiday/school holiday selectors, sunrise/sunset, overnight
+periods, comments/conditions, malformed values, and conflicting OSM source
+values are not interpreted. They produce unknown hours and an
+`openingHoursEvidence` entry with the raw tag, parse status, reason, and source
+attribution. The original payload remains intact in `sourceContext.cityPlaces`.
+
 `itinerary/test/fixtures.ts` contains invented mock places and road times for
 tests only. They are not collected or verified tourism data.
 
@@ -36,5 +65,5 @@ was changed in this worktree.
 Run from the repository root with Node 26 or newer:
 
 ```powershell
-node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test itinerary/test/itinerary.test.mjs
+node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test itinerary/test/itinerary.test.mjs itinerary/test/public-places-adapter.test.mjs
 ```

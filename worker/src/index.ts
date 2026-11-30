@@ -11,11 +11,13 @@ import {
   type OSMElement,
   type TileCursor,
 } from './tourism-data/catalog.ts';
+import { createPublicItineraryPlan, ItineraryRequestError } from './itinerary-api.ts';
 
 interface Env {
   SUPABASE_URL: string;
-  SUPABASE_SECRET_KEY: string;
-  ADMIN_TOKEN: string;
+  SUPABASE_SECRET_KEY?: string;
+  SUPABASE_PUBLISHABLE_KEY?: string;
+  ADMIN_TOKEN?: string;
   DEFAULT_RADIUS_KM: string;
   OVERPASS_URL: string;
   WIKIDATA_SPARQL_URL: string;
@@ -173,13 +175,23 @@ async function db(env: Env, path: string, init: RequestInit = {}) {
 
   const headers = new Headers(init.headers);
 
-  headers.set("apikey", env.SUPABASE_SECRET_KEY);
   headers.set("Content-Type", "application/json");
 
-  // New Supabase secret API keys are not JWTs; send them as apikey only.
-  // Legacy service_role keys still need the Bearer header to select that role.
-  if (!env.SUPABASE_SECRET_KEY.startsWith("sb_secret_")) {
-    headers.set("Authorization", `Bearer ${env.SUPABASE_SECRET_KEY}`);
+  const secretKey = env.SUPABASE_SECRET_KEY?.trim();
+  if (secretKey) {
+    headers.set("apikey", secretKey);
+    // New Supabase secret API keys are not JWTs; send them as apikey only.
+    // Legacy service_role keys still need Bearer auth to select that role.
+    if (!secretKey.startsWith("sb_secret_")) {
+      headers.set("Authorization", `Bearer ${secretKey}`);
+    }
+  } else if ((init.method || "GET").toUpperCase() === "GET" && env.SUPABASE_PUBLISHABLE_KEY?.trim()) {
+    // A publishable key can back only public, RLS-filtered reads. It never
+    // authorizes database writes or admin routes.
+    headers.set("apikey", env.SUPABASE_PUBLISHABLE_KEY.trim());
+    headers.delete("Authorization");
+  } else {
+    throw new Error("A server-side SUPABASE_SECRET_KEY is required for privileged database operations.");
   }
   const response = await fetch(`${env.SUPABASE_URL}/rest/v1/${path}`, {
     ...init,
@@ -1059,6 +1071,7 @@ function isAdmin(request: Request, env: Env) {
   const token = env.ADMIN_TOKEN;
 
   if (
+    !env.SUPABASE_SECRET_KEY?.trim() ||
     typeof token !== "string" ||
     !token.trim() ||
     token === "replace-with-a-long-random-secret" ||
@@ -1127,12 +1140,48 @@ export default {
       if (!UUID_RE.test(cityId)) return json({ error: "A valid city_id is required." }, 400);
       const requestedLimit = Number(url.searchParams.get("limit") || 100);
       const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.min(100, requestedLimit)) : 100;
+      const offsetText = url.searchParams.get("offset") || "0";
+      if (!/^\d+$/.test(offsetText) || Number(offsetText) > 100_000) {
+        return json({ error: "offset must be a non-negative integer no greater than 100000." }, 400);
+      }
+      const offset = Number(offsetText);
       return json(
         await db(
           env,
-          `tourism_city_places?select=distance_km,relevance_score,place:tourism_places!inner(*)&city_id=eq.${encode(cityId)}&is_current=eq.true&place.review_status=eq.approved&place.is_active=eq.true&order=relevance_score.desc&limit=${limit}`,
+          `tourism_city_places?select=distance_km,relevance_score,place:tourism_places!inner(*)&city_id=eq.${encode(cityId)}&is_current=eq.true&place.review_status=eq.approved&place.is_active=eq.true&order=relevance_score.desc,place_id.asc&limit=${limit}&offset=${offset}`,
         ),
       );
+    }
+    if (url.pathname === "/public/itineraries/plan" && request.method === "POST") {
+      let body: unknown;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ error: "Request body must be JSON." }, 400);
+      }
+      try {
+        const plan = await createPublicItineraryPlan(body, async (cityId, placeIds) => {
+          const cities = await db(
+            env,
+            `tourism_cities?select=id,radius_km&id=eq.${encode(cityId)}&is_enabled=eq.true&limit=1`,
+          );
+          if (!Array.isArray(cities) || cities.length !== 1) {
+            throw new ItineraryRequestError("Enabled city not found.", 404);
+          }
+          if (placeIds.length === 0) return { radiusKm: Number(cities[0].radius_km), cityPlaces: [] };
+          const rows = await db(
+            env,
+            `tourism_city_places?select=distance_km,relevance_score,place:tourism_places!inner(*,sources:tourism_place_sources(source_name,source_id,source_url,attribution,license,payload))&city_id=eq.${encode(cityId)}&place_id=in.(${placeIds.map(encode).join(",")})&is_current=eq.true&place.review_status=eq.approved&place.is_active=eq.true&order=relevance_score.desc,place_id.asc&limit=21`,
+          );
+          if (!Array.isArray(rows)) throw new Error("Approved city-place query returned an invalid result.");
+          return { radiusKm: Number(cities[0].radius_km), cityPlaces: rows };
+        });
+        return json(plan);
+      } catch (error) {
+        if (error instanceof ItineraryRequestError) return json({ error: error.message }, error.status);
+        const message = error instanceof Error ? error.message : String(error);
+        return json({ error: message.slice(0, 400) }, 502);
+      }
     }
 
     if (!isAdmin(request, env)) return json({ error: "Unauthorized" }, 401);

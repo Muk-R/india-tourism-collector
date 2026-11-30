@@ -90,6 +90,7 @@ h2 { margin-bottom: 0; font-family: var(--serif); font-size: clamp(28px, 3.4vw, 
 .city-card-copy { display: flex; flex-direction: column; align-items: flex-start; padding: 21px 20px 18px; }
 .city-card-copy .eyebrow { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; font-size: 9px; }
 .mock-tag { display: inline-block; padding: 3px 6px; color: #516756; border: 1px solid #c7d0c5; border-radius: 2px; background: #e8ede5; font-size: 8px; font-family: var(--sans); font-style: normal; font-weight: 700; letter-spacing: .1em; vertical-align: middle; white-space: nowrap; }
+.live-tag { display: inline-block; padding: 3px 6px; color: #315b48; border: 1px solid #b8cfc0; border-radius: 2px; background: #edf4ee; font-size: 8px; font-family: var(--sans); font-weight: 700; letter-spacing: .1em; vertical-align: middle; white-space: nowrap; }
 .city-card h3 { margin: 12px 0 6px; font-family: var(--serif); font-size: 25px; font-weight: 500; letter-spacing: -.025em; }
 .city-card-copy > p:not(.eyebrow) { margin-bottom: 14px; color: var(--muted); font-size: 11px; line-height: 1.6; }
 .city-card .text-link { margin-top: auto; font-size: 10px; }
@@ -129,6 +130,18 @@ h2 { margin-bottom: 0; font-family: var(--serif); font-size: clamp(28px, 3.4vw, 
 .count-label { color: #7e857e; font-size: 9px; font-weight: 700; letter-spacing: .14em; }
 .place-list { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; }
 .place-card { display: flex; min-height: 129px; align-items: flex-start; gap: 12px; padding: 15px 12px; border: 1px solid #e0e0d7; border-radius: 5px; background: rgba(255,255,255,.57); box-shadow: 0 5px 14px rgba(30,43,34,.035); }
+.live-place-card { flex-wrap: wrap; }
+.place-photo { display: grid; width: 100%; gap: 4px; color: #65766a; font-size: 9px; }
+.place-photo img { width: 100%; max-height: 210px; object-fit: cover; border-radius: 4px; }
+.verified-fact { margin: 8px 0; padding: 8px; border-left: 2px solid #8aa68d; background: rgba(232,237,229,.45); }
+.verified-fact p { margin: 0 0 4px; }
+.place-sources { display: flex; flex-wrap: wrap; gap: 6px 10px; margin-top: 8px; font-size: 10px; }
+.place-sources .eyebrow { width: 100%; margin: 0; }
+.history-points { margin-top: 9px; padding-top: 7px; border-top: 1px solid #e8e8e0; }
+.trip-stop { display: flex; gap: 9px; align-items: baseline; margin: 8px 0; font-size: 12px; }
+.trip-result { margin-top: 22px; padding-top: 18px; border-top: 1px solid #e7e7df; }
+.trip-result li { margin: 8px 0; font-size: 12px; }
+.error-note { margin-top: 12px; color: #8a352f; }
 .place-glyph { display: grid; width: 35px; height: 35px; flex: 0 0 35px; place-items: center; border-radius: 50%; color: #65785f; background: #e9ede5; font-size: 19px; }
 .place-copy { min-width: 0; flex: 1; }
 .place-copy .eyebrow { margin: 1px 0 4px; font-size: 8px; }

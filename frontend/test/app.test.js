@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { filterCities, getView, mockCities } from "../data.js";
+import { normalizeCity } from "../api.js";
 
 test("navigation resolves every primary section and city guide", () => {
   for (const route of ["home", "itineraries", "social", "saved"]) {
@@ -17,6 +18,13 @@ test("city search is case insensitive, trimmed, and preserves all cities when bl
   assert.deepEqual(filterCities("jaipur").map((city) => city.id), ["jaipur"]);
   assert.equal(filterCities("unknown").length, 0);
   assert.equal(filterCities("  ").length, mockCities.length);
+});
+
+test("live city routes and search use API records instead of the sample list", () => {
+  const liveCities = [normalizeCity({ id: "c06387bf-0721-4c0f-9374-1cc641b4d106", name: "Hyderabad", state_name: "Telangana", radius_km: 40 })];
+  assert.equal(getView(`#city/${liveCities[0].id}`, liveCities).city.name, "Hyderabad");
+  assert.deepEqual(filterCities("hyderabad", liveCities).map((city) => city.id), [liveCities[0].id]);
+  assert.equal(getView("#city/hyderabad", liveCities).type, "not-found");
 });
 
 test("mock records avoid unsupported ratings and dietary claims", () => {
@@ -47,4 +55,9 @@ test("document exposes accessible landmark navigation and mobile layout", async 
   assert.match(app, /role="status"/);
   assert.match(app, /role="alert"/);
   assert.match(app, /aria-busy/);
+  assert.match(app, /data-use-samples/);
+  assert.match(app, /approved city and place records/i);
+  assert.match(app, /duration unknown/);
+  assert.match(app, /No road times are guessed/);
+  assert.match(html, /name="localise-api-base"/);
 });

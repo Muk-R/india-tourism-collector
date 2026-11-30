@@ -31,10 +31,10 @@ export type TripRequest = {
 export type SchedulePolicy = {
   dayStart: string;
   dayEnd: string;
-  breakfast: { start: string; end: string };
-  lunch: { start: string; end: string };
-  rest: { start: string; end: string };
-  dinner: { start: string; end: string };
+  breakfast: { start: string; end: string } | null;
+  lunch: { start: string; end: string } | null;
+  rest: { start: string; end: string } | null;
+  dinner: { start: string; end: string } | null;
 };
 
 export type Activity = {
@@ -140,6 +140,15 @@ function openingFit(place: Place, date: string, earliest: number, latest: number
   return undefined;
 }
 
+function returnTravelFitsHotel(endOfVisit: number, location: string, hotelId: string, boundsEnd: number, travel: TripRequest["travelMinutes"], fixed: Array<{ start: number; end: number }>) {
+  const back = travel[key(location, hotelId)];
+  if (back == null) return undefined;
+  if (!Number.isInteger(back) || back < 0) throw new Error(`Invalid road travel estimate for ${location} -> ${hotelId}`);
+  let start = endOfVisit;
+  for (const block of fixed) if (start < block.end && start + back > block.start) start = block.end;
+  return start + back <= boundsEnd;
+}
+
 function activity(input: { date: string; offset: string; start: number; end: number; kind: Activity["kind"]; placeId?: string | null; travel?: number | null; notes?: string[]; uncertainty?: Activity["uncertainty"] }): Activity {
   return {
     place_id: input.placeId ?? null, kind: input.kind,
@@ -154,10 +163,12 @@ export function planItinerary(input: TripRequest): Itinerary {
   const policy = { ...DEFAULT_POLICY, ...input.policy };
   const bounds = { start: minute(policy.dayStart), end: minute(policy.dayEnd) };
   if (bounds.end <= bounds.start) throw new Error("dayEnd must be later than dayStart");
-  const fixed = [
+  const fixed = ([
     { kind: "breakfast" as const, span: policy.breakfast }, { kind: "lunch" as const, span: policy.lunch },
     { kind: "rest" as const, span: policy.rest }, { kind: "dinner" as const, span: policy.dinner },
-  ].map(({ kind, span }) => ({ kind, start: minute(span.start), end: minute(span.end) })).sort((a, b) => a.start - b.start);
+  ] as const).flatMap(({ kind, span }) => span === null ? [] : [{
+    kind, start: minute(span.start), end: minute(span.end),
+  }]).sort((a, b) => a.start - b.start);
   for (let i = 0; i < fixed.length; i++) {
     if (fixed[i].end <= fixed[i].start || (i > 0 && fixed[i].start < fixed[i - 1].end)) throw new Error("Meal and rest windows must not overlap");
     if (fixed[i].end > bounds.end || (fixed[i].kind !== "breakfast" && fixed[i].start < bounds.start)) throw new Error("Meal and rest windows must fit within the day bounds");
@@ -197,7 +208,7 @@ export function planItinerary(input: TripRequest): Itinerary {
     for (const slot of slots) {
       cursor = Math.max(cursor, slot.start);
       while (cursor < slot.end) {
-        let choice: { place: Place; travel: number; start: number; uncertainty?: "unknown_hours" } | undefined;
+        const choices: Array<{ place: Place; travel: number; start: number; uncertainty?: "unknown_hours" }> = [];
         for (const place of pending) {
           if (scheduled.has(place.id)) continue;
           if (place.visitMinutes === null) { reasons.set(place.id, "Visit duration is unknown; provide a sourced or user-selected duration."); continue; }
@@ -206,9 +217,15 @@ export function planItinerary(input: TripRequest): Itinerary {
           if (!Number.isInteger(travel) || travel < 0) throw new Error(`Invalid road travel estimate for ${location} -> ${place.id}`);
           const fit = openingFit(place, date, cursor + travel, slot.end, place.visitMinutes);
           if (!fit) continue;
-          choice = { place, travel, start: fit.start, uncertainty: fit.uncertainty };
-          break;
+          if (returnTravelFitsHotel(fit.start + place.visitMinutes, place.id, input.hotelId, bounds.end, input.travelMinutes, dayFixed) === false) {
+            reasons.set(place.id, "Known return road travel to hotel does not fit before the day end.");
+            continue;
+          }
+          choices.push({ place, travel, start: fit.start, uncertainty: fit.uncertainty });
         }
+        // Hard feasibility first; then sourced importance (unknown is neutral), then road time and stable ID.
+        choices.sort((a, b) => (b.place.importance ?? 0) - (a.place.importance ?? 0) || a.travel - b.travel || a.place.id.localeCompare(b.place.id));
+        const choice = choices[0];
         if (!choice) break;
         const { place, travel, start, uncertainty } = choice;
         const visitStart = start;

@@ -36,6 +36,38 @@ test("corridor and remote stops through the 150 km radius remain schedulable wit
   assert.throws(() => planItinerary({ ...trip, places: [mockPlace("too-far", { distanceFromHotelKm: 150.1 })] }), /through 150/);
 });
 
+test("importance breaks equally feasible routes without penalizing distance from hotel", () => {
+  const near = mockPlace("near", { importance: 2, distanceFromHotelKm: 2 });
+  const remote = mockPlace("remote", { importance: 9, distanceFromHotelKm: 150 });
+  const trip = mockTrip({ places: [near, remote], selectedPlaceIds: ["near", "remote"], travelMinutes: {
+    "hotel->near": 10, "near->remote": 10, "remote->hotel": 10,
+    "hotel->remote": 30, "remote->near": 30, "near->hotel": 10,
+  } });
+  const result = planItinerary(trip);
+  assert.equal(result.status, "feasible");
+  assert.equal(flatten(result).find((a) => a.kind === "visit").place_id, "remote");
+});
+
+test("importance never overrides hotel return feasibility", () => {
+  const nearby = mockPlace("near", { importance: 1 });
+  const importantButInfeasible = mockPlace("remote", { importance: 10, distanceFromHotelKm: 150 });
+  const result = planItinerary(mockTrip({ places: [nearby, importantButInfeasible], selectedPlaceIds: ["near", "remote"], travelMinutes: {
+    "hotel->near": 10, "near->hotel": 10, "hotel->remote": 300, "near->remote": 5, "remote->hotel": 600,
+  } }));
+  assert.equal(flatten(result).some((a) => a.kind === "visit" && a.place_id === "near"), true);
+  assert.equal(flatten(result).some((a) => a.kind === "visit" && a.place_id === "remote"), false);
+  assert.match(result.unscheduled.find((stop) => stop.place_id === "remote").reason, /return.*fit/i);
+});
+
+test("unknown importance is neutral while known road time breaks the tie", () => {
+  const unknown = mockPlace("unknown");
+  const scoredZero = mockPlace("zero", { importance: 0 });
+  const result = planItinerary(mockTrip({ places: [unknown, scoredZero], selectedPlaceIds: ["unknown", "zero"], travelMinutes: {
+    "hotel->unknown": 30, "unknown->hotel": 10, "hotel->zero": 10, "zero->hotel": 10,
+  } }));
+  assert.equal(flatten(result).find((a) => a.kind === "visit").place_id, "zero");
+});
+
 test("confirmed closed and last-entry-infeasible places are retained as unscheduled", () => {
   const closed = mockPlace("closed", { openingHours: { 2: [] } });
   const late = mockPlace("late", { openingHours: Object.fromEntries(Array.from({ length: 7 }, (_, day) => [day, [{ open: "09:00", close: "18:00", lastEntry: "09:00" }]])) });
@@ -43,6 +75,15 @@ test("confirmed closed and last-entry-infeasible places are retained as unschedu
   assert.equal(result.status, "needs_review");
   assert.deepEqual(result.unscheduled.map((stop) => stop.place_id), ["closed", "late"]);
   assert.ok(result.unscheduled.every((stop) => stop.selected));
+});
+
+test("last entry and closing time are inclusive at their feasible boundary", () => {
+  const boundary = mockPlace("boundary", { visitMinutes: 60, openingHours: Object.fromEntries(Array.from({ length: 7 }, (_, day) => [day, [{ open: "09:00", close: "10:00", lastEntry: "09:00" }]])) });
+  const result = planItinerary(mockTrip({ places: [boundary], selectedPlaceIds: ["boundary"], travelMinutes: { "hotel->boundary": 0, "boundary->hotel": 0 } }));
+  const visit = flatten(result).find((activity) => activity.kind === "visit");
+  assert.equal(result.status, "feasible");
+  assert.equal(visit.starts_at.slice(11, 16), "09:00");
+  assert.equal(visit.ends_at.slice(11, 16), "10:00");
 });
 
 test("unknown hours remain explicitly uncertain and unknown duration is not invented", () => {
@@ -61,12 +102,20 @@ test("unknown road legs have null times and selected stops are not silently drop
   assert.equal(flatten(result).filter((a) => a.kind === "visit").length, 0);
 });
 
-test("a known return leg that cannot fit is exposed as an untimed impossible constraint", () => {
-  const result = planItinerary(mockTrip({ places: [mockPlace("far")], selectedPlaceIds: ["far"], travelMinutes: { "hotel->far": 20, "far->hotel": 720 } }));
+test("unknown hotel return travel stays tentative instead of blocking an otherwise timed visit", () => {
+  const result = planItinerary(mockTrip({ places: [mockPlace("a")], selectedPlaceIds: ["a"], travelMinutes: { "hotel->a": 20, "a->hotel": null } }));
   const returnLeg = flatten(result).find((activity) => activity.kind === "travel" && activity.place_id === "hotel");
   assert.equal(result.status, "needs_review");
+  assert.ok(flatten(result).some((activity) => activity.kind === "visit" && activity.place_id === "a"));
   assert.equal(returnLeg.starts_at, null);
-  assert.match(returnLeg.constraint_notes[0], /does not fit/);
+  assert.equal(returnLeg.uncertainty, "unknown_travel");
+});
+
+test("a known return leg that cannot fit keeps the visit unscheduled with a clear reason", () => {
+  const result = planItinerary(mockTrip({ places: [mockPlace("far")], selectedPlaceIds: ["far"], travelMinutes: { "hotel->far": 20, "far->hotel": 720 } }));
+  assert.equal(result.status, "needs_review");
+  assert.equal(flatten(result).some((activity) => activity.kind === "visit" && activity.place_id === "far"), false);
+  assert.match(result.unscheduled.find((stop) => stop.place_id === "far").reason, /return.*fit/i);
 });
 
 test("meals, rest, and activities never overlap; breakfast ends before lunch starts", () => {
@@ -80,6 +129,22 @@ test("meals, rest, and activities never overlap; breakfast ends before lunch sta
     assert.ok(breakfast.ends_at <= lunch.starts_at);
     assert.ok(day.activities.some((a) => a.kind === "rest"));
   }
+});
+
+test("short custom-duration plans can omit meal and rest blocks without inventing stops", () => {
+  const input = mockTrip({
+    selectedPlaceIds: ["a"],
+    places: [mockPlace("a", { visitMinutes: 45, openingHours: {} })],
+    travelMinutes: { "hotel->a": 0, "a->hotel": 0 },
+    policy: {
+      dayStart: "10:00", dayEnd: "12:00",
+      breakfast: null, lunch: null, rest: null, dinner: null,
+    },
+  });
+  const planned = planItinerary(input);
+  assert.equal(planned.days[0].activities.some((activity) => ["breakfast", "lunch", "rest", "dinner"].includes(activity.kind)), false);
+  assert.ok(planned.days[0].activities.some((activity) => activity.kind === "visit" && activity.place_id === "a"));
+  assert.equal(planned.days.flatMap((day) => day.activities).filter((activity) => activity.kind === "travel").length, 0);
 });
 
 test("impossible meal windows are rejected instead of producing overlapping output", () => {
@@ -129,6 +194,17 @@ test("rescheduling omits same-day fixed activities before the delayed start", ()
   assert.ok(currentDay);
   const beforeDelayedStart = currentDay.activities.filter((activity) => activity.starts_at && Date.parse(activity.starts_at) < earliest);
   assert.deepEqual(beforeDelayedStart, []);
+});
+test("a delay through the end of the day moves remaining visits to the next date", () => {
+  const trip = mockTrip();
+  const original = planItinerary(trip);
+  const current = flatten(original).find((activity) => activity.kind === "visit" && activity.place_id === "a");
+  const result = rescheduleItinerary(original, trip, 11 * 60, "a");
+  const next = flatten(result).find((activity) => activity.kind === "visit" && activity.place_id === "b");
+  assert.ok(current?.ends_at && next?.starts_at);
+  assert.equal(next.starts_at.slice(0, 10), "2026-11-25");
+  assert.ok(Date.parse(next.starts_at) >= Date.parse(current.ends_at) + 11 * 60 * 60_000);
+  assert.equal(overlaps(result), false);
 });
 test("invalid trip window and date offset fail fast", () => {
   assert.throws(() => planItinerary(mockTrip({ days: 22 })), /days must be/);

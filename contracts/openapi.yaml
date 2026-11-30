@@ -60,6 +60,10 @@ paths:
         - name: limit
           in: query
           schema: { type: integer, minimum: 1, maximum: 100, default: 100 }
+        - name: offset
+          in: query
+          description: Zero-based page offset. Stable ordering uses relevance score then place ID.
+          schema: { type: integer, minimum: 0, maximum: 100000, default: 0 }
       responses:
         '200':
           description: Current city-place links ordered by relevance score.
@@ -239,8 +243,8 @@ paths:
   /public/itineraries/plan:
     post:
       tags: [Planned Localise]
-      summary: Create a feasible itinerary proposal
-      x-implementation-status: planned
+      summary: Create an evidence-aware itinerary proposal from approved city places
+      x-implementation-status: implemented
       security: []
       requestBody:
         required: true
@@ -249,7 +253,7 @@ paths:
             schema: { $ref: '#/components/schemas/ItineraryRequest' }
       responses:
         '200':
-          description: Itinerary and constraint notes.
+          description: Itinerary, source-aware route eligibility, and constraint notes. Unknown durations, hours, or travel legs are retained as unknown.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Itinerary' }
@@ -428,20 +432,49 @@ components:
         classification_source: { type: [string, 'null'] }
     ItineraryRequest:
       type: object
-      required: [city_id, start_date, days]
+      required: [city_id, start_date, days, utc_offset, selected_place_ids]
       properties:
         city_id: { type: string, format: uuid }
         start_date: { type: string, format: date }
-        days: { type: integer, minimum: 1, maximum: 21 }
+        days: { type: integer, minimum: 1, maximum: 7 }
         hotel_id: { type: [string, 'null'], format: uuid }
-        selected_place_ids: { type: array, items: { type: string, format: uuid } }
+        selected_place_ids: { type: array, minItems: 1, maxItems: 20, uniqueItems: true, items: { type: string, format: uuid } }
         travel_mode: { type: string, enum: [driving, walking, transit], default: driving }
+        trip_scope: { type: string, enum: [city, nearby_escapes], default: city, description: 'City scope uses the configured city radius; nearby escapes are separately classified beyond that radius and up to 150 km.' }
+        duration_hours: { type: integer, minimum: 2, maximum: 16, description: 'Optional one-day custom trip length.' }
+        start_time: { type: string, pattern: '^(?:[01][0-9]|2[0-3]):[0-5][0-9]$', description: 'Optional local start time; requires duration_hours.' }
+        utc_offset: { type: string, pattern: '^([+-](0[0-9]|1[0-3]):[0-5][0-9]|[+-]14:00)$', example: '+05:30', description: 'Explicit local UTC offset used for itinerary timestamps.' }
     Itinerary:
       type: object
-      required: [status, days]
+      required: [status, days, selected_place_ids, unscheduled, constraint_notes]
       properties:
         itinerary_id: { type: string, format: uuid }
+        trip_scope: { type: string, enum: [city, nearby_escapes] }
         status: { type: string, enum: [proposed, feasible, partial, needs_review] }
+        route_eligibility:
+          type: object
+          required: [ready, travel_mode_requested, travel_estimates_available, selected_place_count, coordinates_valid_count, verified_duration_count, opening_hours_evidence_count, road_legs_verified_count, blockers]
+          properties:
+            ready: { type: boolean }
+            travel_mode_requested: { type: string, enum: [driving, walking, transit] }
+            travel_estimates_available: { type: boolean }
+            selected_place_count: { type: integer, minimum: 0 }
+            coordinates_valid_count: { type: integer, minimum: 0 }
+            verified_duration_count: { type: integer, minimum: 0 }
+            opening_hours_evidence_count: { type: integer, minimum: 0 }
+            road_legs_verified_count: { type: integer, minimum: 0 }
+            blockers: { type: array, items: { type: string } }
+        selected_place_ids: { type: array, items: { type: string, format: uuid }, description: 'Selected stops retained by the itinerary engine, including those that remain unscheduled.' }
+        unscheduled:
+          type: array
+          items:
+            type: object
+            required: [place_id, selected, reason]
+            properties:
+              place_id: { type: string, format: uuid }
+              selected: { type: boolean }
+              reason: { type: string }
+        constraint_notes: { type: array, items: { type: string } }
         days:
           type: array
           items:
@@ -455,7 +488,8 @@ components:
                   properties:
                     place_id: { type: [string, 'null'], format: uuid }
                     kind: { type: string, enum: [visit, breakfast, lunch, dinner, rest, travel] }
-                    starts_at: { type: string, format: date-time }
-                    ends_at: { type: string, format: date-time }
+                    starts_at: { type: [string, 'null'], format: date-time }
+                    ends_at: { type: [string, 'null'], format: date-time }
                     travel_minutes_from_previous: { type: [integer, 'null'], minimum: 0 }
                     constraint_notes: { type: array, items: { type: string } }
+                    uncertainty: { type: string, enum: [unknown_duration, unknown_hours, unknown_travel], description: 'Present when an activity is only tentative or a travel estimate is unavailable.' }
